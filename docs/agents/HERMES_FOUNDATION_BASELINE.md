@@ -34,8 +34,9 @@ PR #276 (separate blocker issue #275) merged a dependency-only security fix to
 Python dependency constraints, the lock and Dockerfile lower bound; it did not
 change Agent/Network source code or the symbols inventoried here. The final
 Compose and local container scans below used the corrected dependencies, and
-PR #276's required checks passed on that code. PR #274's exact-head checks
-remain the final WHF-001 merge gate.
+PR #276's required checks passed on that code. At the time this report was
+written, PR #274's exact-head checks remained the final WHF-001 merge gate;
+that pre-merge status is superseded by the post-merge update below.
 
 The Hermes reference was fetched and checked out at the exact investigation
 commit in the package, `eb2fe3489fef89981649a559d784ef6098e5e4d4`. The package
@@ -233,9 +234,9 @@ These are actual observations so far; no unrun check is presented as passing.
 | Compose contract and backend mocked suite | PASS | `docker compose -f compose.test.yaml config --quiet` passed. `docker compose -p whf-222-mocked -f compose.test.yaml -f /tmp/whf-dockerfix/compose.override.yaml run --build --rm backend-mocked`: exit 0, 3,175 tests, 10 subtests, 6 warnings in 40.14s. The temporary Docker build override installed the host CA bundle and enabled system certificates for uv; repository Docker/Compose files were unchanged. |
 | Canonical backend Compose after #275 dependency fix | PASS | Independent QA ran `docker compose --parallel 1 -p whf-275-qa -f compose.test.yaml -f /tmp/whf275-qa-compose.override.yaml up --build --abort-on-container-exit --exit-code-from tests tests`: exit 0. `backend-mocked.xml`: 3,175 passed, 0 failed/skipped. `backend-integration.xml`: 475 total, 391 passed, 84 explicit skips, 0 failed. Skips: 72 CLI E2E tests require a compiled/configured CLI binary; 12 billing/tools cases do not exist in this repository. The image runtime versions were certifi 2026.11.20, dnspython 2.9.2, pymongo 4.20.2 and pypdf 6.21.4. JUnit hashes: mocked `3ecc3a34fb3a2543b5fa464ecfd2bd148518a7cedfc943c7faf72ae054e434c1`; integration `0db0aebe95b8882fc42a16657028ef24b27a9077cfb0614f307cd8b9838f4b77`. |
 | Compose setup limitations (resolved) | PASS ON SERIAL RETRY | Initial build hit Cloud proxy `UnknownIssuer`; retry with only a temporary trusted CA and `UV_SYSTEM_CERTS=true` retained TLS verification. The first parallel VFS build ran out of space before tests started; serial `--parallel 1` retry completed as above. Local service fake-provider routing used `NO_PROXY` in `/tmp` only. The isolated project was removed with `down -v --remove-orphans`. |
-| Additional replay from WHF-001 worktree | BLOCKED BEFORE TESTS | A later replay after merging #276 could not create its isolated Compose stack: Docker VFS exhausted the host disk (77 MB free). Migrations/tests did not start and no artifact was produced. No global Docker cleanup was run. The PASS above is the independent full Compose QA on the same runtime source and corrected lock from merged #276; the remote exact-head PR #274 checks remain mandatory. |
+| Additional replay from WHF-001 worktree | BLOCKED BEFORE TESTS | A later replay after merging #276 could not create its isolated Compose stack: Docker VFS exhausted the host disk (77 MB free). Migrations/tests did not start and no artifact was produced. No global Docker cleanup was run. The PASS above is the independent full Compose QA on the same runtime source and corrected lock from merged #276; at report time, remote exact-head PR #274 checks remained mandatory (pre-merge status, superseded below). |
 | Independent fake Agent/Network + journal smoke | PASS | The integration JUnit includes `test_network_runtime_executes_real_agent_against_fake_custom_provider_with_two_commits` in legacy/remote/missing/migrated modes, `test_network_invoker_uses_public_transaction_bounded_agent_runtime`, and `test_redis_buffer_is_persisted_to_mongodb_with_contiguous_watermark`. Assertions verify one fake-provider request, matching invocation/Agent Run identity and two commits (missing config asserts zero calls); the separate Redis/Mongo test checks contiguous journal sequences and terminal watermark. Tests do not print literal UUIDs; no UUIDs are copied into the report. |
-| Container security scan / PR #276 | PASS | The resolved baseline scan found fixed Python dependency findings; separate blocker PR #276 updated constraints, lock and Dockerfile's duplicate pypdf lower bound. Required CI `containers` run `48081853957` built/scanned API, Workers, Web and ChatSurface and passed, including multiarch builds. Local Trivy v0.70.0 with `CRITICAL,HIGH`, `ignore-unfixed` and exit code 1 found no fixable HIGH/CRITICAL in API/Workers. JSON SHA-256: API `8c248a58444c97fc6195a279cf9d1952b32f62b35dc292fb7bc756d1d8bc852`; Workers `ca996a06d6fed44ca2f3989a2d33b14639f12580013018f78fa93dec5c022c31`. PR #274's post-sync checks remain the final gate. |
+| Container security scan / PR #276 | PASS | The resolved baseline scan found fixed Python dependency findings; separate blocker PR #276 updated constraints, lock and Dockerfile's duplicate pypdf lower bound. Required CI `containers` run `48081853957` built/scanned API, Workers, Web and ChatSurface and passed, including multiarch builds. Local Trivy v0.70.0 with `CRITICAL,HIGH`, `ignore-unfixed` and exit code 1 found no fixable HIGH/CRITICAL in API/Workers. JSON SHA-256: API `8c248a58444c97fc6195a279cf9d1952b32f62b35dc292fb7bc756d1d8bc852`; Workers `ca996a06d6fed44ca2f3989a2d33b14639f12580013018f78fa93dec5c022c31`. At report time, PR #274's post-sync checks remained the final gate; see post-merge update below. |
 | Independent code review | PASS | The independent reviewer raised and rechecked the Go-version, Compose-error and Graphify query-count findings. All were corrected; the final review reported no remaining content findings. |
 | PR #220 | OPEN / overlap found | Head `6318f632bf315f61924df25fe2c96539cda28f6f`; not merged. Revalidate affected source/test observations if it merges. |
 | Kanban board | NOT CONFIGURED | GitHub issue #222 has no project item, labels or milestone. No board was created; use the canonical issue and PR evidence unless the owner configures a project. |
@@ -250,9 +251,39 @@ can inform those decisions, but the report must not be interpreted as their
 approval. WHF-002 remains blocked until the owner records the required
 ratifications.
 
-WHF-001 remains incomplete until PR #274 is merged and its post-merge smoke
-is verified. Before merge, the exact PR head must have green required CI, a
-successful independent fake Agent/Network smoke and final review; the target
-base was rechecked against still-open PR #220. The original TLS/disk setup
-failures and their successful isolated retry are recorded above. No behavior
-change, deployment, cutover or migration is authorized by this inventory.
+### Historical pre-merge status
+
+When this baseline was first written, WHF-001 was incomplete pending PR #274's
+merge and post-merge smoke verification. The exact-head CI, independent fake
+Agent/Network smoke, final review, target-base recheck against open PR #220,
+and original TLS/disk setup retry described above record that pre-merge state.
+This status is retained as history and superseded by the update below. No
+behavior change, deployment, cutover or migration was authorized by this
+inventory.
+
+### Post-merge update
+
+PR #274 merged with merge commit
+`133e306a7f05c049b74950bd0ae3da136cdf0201`; the merged PR head was
+`d80e83cb07230b4e81fcdef14bf1c18ce9d66ad3`. Post-merge acceptance run `48104309095` and tests run
+`48104309550` passed. This closes the WHF-001 merge and post-merge validation
+gate. D01–D12 remain pending owner ratification; this merge and its validation
+do not approve those architecture decisions.
+
+### Owner ratification update — 2026-12-08
+
+After this WHF-001 baseline and its post-merge update were recorded, the owner
+explicitly replied in the #223 decision review: “Ratifico D01–D12 e os valores
+propostos”. This is a later decision record and does not alter the observations
+or historical statements above. The owner accepted the D01–D12 directions as
+written in the WHF-002 matrix, including D07's maximum four concurrent temporary
+children per parent and inherited, atomic parent Accepted Run budgeting that
+fails closed when no canonical measurable budget exists; D08's five-cycle,
+24-hour-per-activation and one-active-Run-per-Goal limits; and D11's numeric
+thresholds (100% applicable deterministic tests, zero bypasses/unauthorized
+effects, at most 1.0 percentage-point quality/schema drop, at most 10% p95 and
+known-price cost regressions, and at least 30 controlled repetitions per
+scenario). No absolute token/cost ceiling, exact Hermes distribution revision,
+implementation-level schema types, runtime behavior or production activation
+was selected or proven by this decision. The dependent issues still require
+implementation evidence and their own dependency/acceptance gates.
