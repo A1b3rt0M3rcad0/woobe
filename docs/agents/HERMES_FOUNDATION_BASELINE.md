@@ -269,3 +269,21 @@ PR #274 merged with merge commit
 `48104309550` passed. This closes the WHF-001 merge and post-merge validation
 gate. D01–D12 remain pending owner ratification; this merge and its validation
 do not approve those architecture decisions.
+
+### Owner ratification update — 2026-12-08
+
+After this WHF-001 baseline and its post-merge update were recorded, the owner
+explicitly replied in the #223 decision review: “Ratifico D01–D12 e os valores
+propostos”. This is a later decision record and does not alter the observations
+or historical statements above. The owner accepted the D01–D12 directions as
+written in the WHF-002 matrix, including D07's maximum four concurrent temporary
+children per parent and inherited, atomic parent Accepted Run budgeting that
+fails closed when no canonical measurable budget exists; D08's five-cycle,
+24-hour-per-activation and one-active-Run-per-Goal limits; and D11's numeric
+thresholds (100% applicable deterministic tests, zero bypasses/unauthorized
+effects, at most 1.0 percentage-point quality/schema drop, at most 10% p95 and
+known-price cost regressions, and at least 30 controlled repetitions per
+scenario). No absolute token/cost ceiling, exact Hermes distribution revision,
+implementation-level schema types, runtime behavior or production activation
+was selected or proven by this decision. The dependent issues still require
+implementation evidence and their own dependency/acceptance gates.

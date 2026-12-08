@@ -1,11 +1,11 @@
 # ADR 0006 — Hermes foundation and runtime boundary
 
-**Status:** Proposed — pending explicit owner ratification in WHF-002 #223.
+**Status:** Owner-ratified architecture direction — 2026-12-08, WHF-002 #223.
 **Scope:** D01–D04, D09 and D10.
 **Normative source:** migration package v1.0, SHA-256 `3c6893345bbba7ba1d2cab223419d9de8f64f57c87e8296fb0eb5c09e1eba8fc`.
 **Evidence base:** WHF-001 report; Woobe `master` merge commit `133e306a7f05c049b74950bd0ae3da136cdf0201`; Hermes investigation snapshot `eb2fe3489fef89981649a559d784ef6098e5e4d4`.
 
-This ADR records proposals for review. It does not authorize runtime behavior changes, establish Hermes compatibility, or approve a distribution pin. The Hermes snapshot is an investigation reference only.
+The owner ratified the architecture directions below exactly as proposed on 2026-12-08. This decision does not prove Hermes compatibility or authorize runtime behavior before the required dependent-ticket evidence. The Hermes snapshot remains an investigation reference only; a distribution revision must be selected and verified in #224.
 
 ## Context
 
@@ -15,16 +15,16 @@ The Woobe project requires Python `>=3.14`; the investigated Hermes `pyproject.t
 
 ## Options considered
 
-| Option | Benefits | Risks / evidence needed | Proposal |
+| Option | Benefits | Risks / evidence needed | Ratified direction |
 | --- | --- | --- | --- |
 | Import Hermes as a library in the Woobe process | Lowest IPC and packaging overhead; direct Python composition | Shared globals, `os.environ`, threads, async loops, cancellation and library version compatibility can cross runs | Defer unless concurrency, isolation and compatibility tests prove it safe |
-| Run an isolated Hermes worker per execution/scope behind a Woobe adapter | Separate process boundary; if selected, the worker may use a separately pinned Python runtime | Startup/IPC cost, worker cleanup, protocol versioning, crash recovery and cross-runtime compatibility need proof; process separation alone guarantees none of these | Preferred boundary for the POC, pending D02 ratification and measured evidence |
+| Run an isolated Hermes worker per execution/scope behind a Woobe adapter | Separate process boundary; if selected, the worker may use a separately pinned Python runtime | Startup/IPC cost, worker cleanup, protocol versioning, crash recovery and cross-runtime compatibility need proof; process separation alone guarantees none of these | Ratified default boundary for the POC; execution behavior still depends on isolation and compatibility evidence in #225 |
 | Maintain a broad Woobe fork or parallel runtime | Allows local changes without upstream constraints | Duplicates upstream behavior, obscures provenance and increases upgrade burden | Reject as default; consider only a minimal documented patch after upstream options fail and owner approval |
 | Use public upstream extension points behind a narrow adapter | Reuses upstream structure while preserving Woobe contracts | Extension points, signatures and licenses must be verified at the pinned revision | Preferred reuse path under D01, subject to the distribution review in WHF-003 |
 
-## Proposed boundaries and ownership
+## Ratified boundaries and ownership
 
-| Fact / capability | Owner proposal | Hermes role proposal |
+| Fact / capability | Woobe authority | Ratified Hermes role direction |
 | --- | --- | --- |
 | Agent definition, Agent identity and immutable Release | Woobe domain and release pipeline | Deterministic input to a managed runtime projection |
 | Acceptance, Run/Session identity, authorization and terminal state | Woobe Core and its existing durable stores | Receives opaque handles and returns normalized events/results |
@@ -35,19 +35,19 @@ The Woobe project requires Python `>=3.14`; the investigated Hermes `pyproject.t
 | Profile/SOUL/configuration materialization | Woobe Agent + Release + authorized scope | Derived, deterministic files or in-memory configuration; not a second durable owner |
 | Execution location | Woobe target contract and policy | Local isolated worker first; a Node is a location/execution contract, not a remote deployment requirement |
 
-The proposed adapter contract is `Invoke v1`, `Result v1` and `Event v1`, derived from `specs/01-FOUNDATION.md` and `specs/06-NETWORKS.md`. These are Woobe–Hermes boundary proposals, not APIs confirmed at the investigated Hermes revision. Any implementation must use opaque, server-resolved context/credential handles, versioned schemas and bounded payloads. Woobe assigns canonical event sequence and validates terminal results.
+The owner ratified Woobe's authority at the Hermes adapter boundary, including opaque, server-resolved context/credential handles, versioned schemas, bounded payloads, canonical Woobe event sequencing and validated terminal results. The `Invoke v1`, `Result v1` and `Event v1` field sets below remain conceptual examples derived from `specs/01-FOUNDATION.md` and `specs/06-NETWORKS.md`; they are not separately approved API schemas or APIs confirmed at the investigated Hermes revision.
 
-| Proposed schema ID | Conceptual v1 fields | Constraints pending owner review |
+| Conceptual schema candidate | Illustrative v1 fields | Required invariants; schema details remain open |
 | --- | --- | --- |
-| `woobe.hermes.invoke/v1` | `schema_version`, `invocation_id`, `parent_invocation_id?`, `run_id`, `session_id`, `project_id`, `agent_id`, `release_id`, `target_node_ref?`, `task{objective,inputs,artifact_refs,expected_output_schema_ref}`, `mode`, `idempotency_key`, `attempt`, `engine_revision`, `config_digest`, `capability_digest`, `deadline`, typed `budget{acceptance_budget_ref,reservation_ref,reservation_idempotency_key,network{remaining_depth,max_invocations_remaining,remaining_timeout_seconds,max_result_chars,max_concurrent_children},token_budget_ref?,cost_budget_ref?}`, `protected_context_handle?`, `credential_handle?`, `trace_correlation_id` | `target_node_ref` is required only for Network children. `task` and artifact refs are bounded, typed and authorized. Woobe resolves budget refs and atomically reserves before child dispatch; the worker cannot mint/enlarge a reservation. Missing/unreadable/expired budget or reservation data fails closed; token/cost-consuming work also fails closed without its measurable budget ref. Handles are opaque/server-resolved; never raw secrets, protected values, unrestricted paths or authority claims. Exact schema/limits remain pending owner review. |
+| `woobe.hermes.invoke/v1` | `schema_version`, `invocation_id`, `parent_invocation_id?`, `run_id`, `session_id`, `project_id`, `agent_id`, `release_id`, `target_node_ref?`, `task{objective,inputs,artifact_refs,expected_output_schema_ref}`, `mode`, `idempotency_key`, `attempt`, `engine_revision`, `config_digest`, `capability_digest`, `deadline`, typed `budget{acceptance_budget_ref,reservation_ref,reservation_idempotency_key,network{remaining_depth,max_invocations_remaining,remaining_timeout_seconds,max_result_chars,max_concurrent_children},token_budget_ref?,cost_budget_ref?}`, `protected_context_handle?`, `credential_handle?`, `trace_correlation_id` | `target_node_ref` is required only for Network children. `task` and artifact refs are bounded, typed and authorized. Woobe resolves budget refs and atomically reserves before child dispatch; the worker cannot mint/enlarge a reservation. Missing/unreadable/expired budget or reservation data fails closed; token/cost-consuming work also fails closed without its measurable budget ref. Handles are opaque/server-resolved; never raw secrets, protected values, unrestricted paths or authority claims. Exact schema types and limits must be closed in implementation tickets before runtime use. |
 | `woobe.hermes.result/v1` | `schema_version`, `invocation_id`, `status`, bounded `result`, optional `structured_result`, typed `artifact_refs[]`, `error_code?`, `usage`, `checkpoint_ref?` | `status` maps to existing Woobe Run/Invocation states; it does not create public status values. Structured output and artifact ACLs are validated. No raw chain-of-thought or unbounded output. |
 | `woobe.hermes.event/v1` | `schema_version`, stable `event_id`, `invocation_id`, `parent_invocation_id?`, `source`, `source_sequence`, `event_kind`, `occurred_at`, sanitized `payload`, `visibility_scope`, `usage_delta?`, `trace_correlation_id` | `source_sequence` is worker-local; Woobe deduplicates and assigns canonical journal sequence. Model, user-stream, trace and audit visibility stay separate. |
 
-Exact types, enum mappings, payload limits and compatibility rules remain open. The complete field matrix and budget proposal are recorded in [WHF-002's decision matrix](../agents/hermes-foundation/WHF-002-DECISION-MATRIX.md).
+The adapter-boundary ownership and invariants are ratified; the exact schema field sets remain conceptual and are not separate API approvals. Exact types, enum mappings, payload limits and compatibility rules remain implementation details for the dependent tickets. The complete field matrix and budget proposal are recorded in [WHF-002's decision matrix](../agents/hermes-foundation/WHF-002-DECISION-MATRIX.md).
 
-## Proposed decisions
+## Ratified decisions
 
-| ID | Proposal — still pending owner ratification | Required evidence before dependent behavior |
+| ID | Ratified decision | Required evidence before dependent behavior |
 | --- | --- | --- |
 | D01 | Pin an upstream Hermes revision for each distribution; prefer public extensions and narrow adapters; permit only a minimal, inventoried fork if necessary | SBOM, license review, lock and reproducible build, POC, upstream patch ledger |
 | D02 | Isolate the worker per execution/scope by default; permit in-process use only after proving concurrent isolation and compatibility | Concurrent sessions, globals, `HOME`/environment, signals, cancellation, timeout and no late side effects |
@@ -56,7 +56,7 @@ Exact types, enum mappings, payload limits and compatibility rules remain open. 
 | D09 | Reuse compute backends only behind isolation; model Nodes as a location/execution contract; local worker and fake Node are sufficient for this sprint | Threat model, fake-node routing and evidence that context/authorization remain scoped |
 | D10 | Cut over only through a new immutable candidate Release that pins runtime/config/state; preserve safe legacy read/replay and rollback to a compatible Release/state | Restore, migration, compatibility and rollback rehearsal before any cutover decision |
 
-## Consequences if ratified
+## Consequences of ratified decisions
 
 - No downstream ticket may treat the Hermes investigation commit or the current `master` pins as a distribution decision.
 - Failure to prove isolation or an upstream capability gap becomes an explicit blocking decision with evidence and options; it is not permission to invent a substitute.
@@ -65,7 +65,7 @@ Exact types, enum mappings, payload limits and compatibility rules remain open. 
 
 ## Owner disposition
 
-**Pending.** The owner must record `ratified`, `amended` (with the affected D IDs), or `rejected/deferred` for each proposal in #223. Until then, this ADR is not accepted and creates no implementation authorization.
+**Ratified by the owner on 2026-12-08:** D01–D04, D09 and D10 were accepted exactly as proposed in the explicit reply recorded for #223. This establishes architecture direction only; it does not claim compatibility, complete downstream evidence, or authorize runtime behavior outside accepted implementation tickets.
 
 ## Normative references
 
