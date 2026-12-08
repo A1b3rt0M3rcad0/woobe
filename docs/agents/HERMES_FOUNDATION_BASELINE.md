@@ -82,10 +82,9 @@ The seeded query
 `graphify query "HTTP runtime composition routes Agent and Network runs to their execution and persistence components" --seed packages_woobe_api_src_runtime_composition_runtimehttpcomposition_run --depth 3 --budget 1000`
 found the Agent/Network dispatch split, `run_network_http`, the public runtime
 environment guard, request/response adapters and streaming/re-attach
-entrypoints. The query
+entrypoints; it traversed 156 nodes. The seeded query
 `graphify query "NetworkExecutor invokes Agent runtime and stores its completion" --seed packages_woobe_core_src_modules_network_application_runtime_networkexecutor_execute --depth 3 --budget 1200`
-traversed 156 nodes. The Network executor query traversed 47 nodes and found
-`invoke_node`, delegation and budget handling. The path
+found `invoke_node`, delegation and budget handling across 47 nodes. The path
 `graphify path packages_woobe_core_src_modules_network_application_runtime_networkexecutor_execute packages_woobe_workers_src_woobe_workers_composition_network_agent_runtime_projectraiagentinvoker_invoke --undirected`
 returned two `references` hops through `AgentInvocationResult`; Graphify labels
 the path `EXTRACTED` with a weak reference relation. It is navigation evidence,
@@ -225,7 +224,7 @@ These are actual observations so far; no unrun check is presented as passing.
 | Canonical backend Compose | BLOCKED DURING BUILD | `docker compose -f compose.test.yaml up --build --exit-code-from tests tests`: uv could not verify the TLS issuer for `files.pythonhosted.org` (`UnknownIssuer`); no tests started. The host CA bundle was then supplied only through `/tmp/whf-dockerfix/compose.override.yaml` and a temporary BuildKit context. |
 | Trusted-CA full Compose retry | BLOCKED BY HOST DISK | The same `up --build --exit-code-from tests tests` command with `-f /tmp/whf-dockerfix/compose.override.yaml` built the images, then Docker VFS failed to create the full service stack with `no space left on device`. The overlay had about 3.1 GB free before the isolated QA attempt; no full backend integration result is claimed. |
 | Independent fake Agent/Network smoke | BLOCKED BEFORE MIGRATION | QA independently ran `docker compose -p whf-222-qa -f compose.test.yaml -f /tmp/whf-dockerfix/compose.override.yaml -f /tmp/whf-222-qa-artifacts.override.yaml run --build --rm backend-integration sh -ec 'alembic -c packages/woobe-core/alembic.ini upgrade head && python -m pytest -q -s tests/integration/network/test_network_runtime_fake_provider_postgres.py tests/integration/agent/test_network_agent_runtime_bridge.py --junitxml=/artifacts/whf-222-focused.xml'`. Docker exited 1 creating the fake-provider container with `no space left on device`. Alembic and pytest did not start; no IDs, journal observations or JUnit artifact were produced. QA removed only its project containers/network. The full remote PR CI and a successful isolated smoke remain merge gates. |
-| Independent code review | NEEDS FINAL PASS | The first review found and reported a medium Go-version statement error. This report now distinguishes Go 1.27.1 CLI builds from the 1.25.x Quality Gate; request independent re-review on the final diff. |
+| Independent code review | NEEDS RE-REVIEW | The Go-version and Compose-error findings were corrected, and the final review found a Graphify query-count attribution error. Query counts are now attributed to their actual seeds; request one final independent pass. |
 | PR #220 | OPEN / overlap found | Head `6318f632bf315f61924df25fe2c96539cda28f6f`; not merged. Revalidate affected source/test observations if it merges. |
 | Kanban board | NOT CONFIGURED | GitHub issue #222 has no project item, labels or milestone. No board was created; use the canonical issue and PR evidence unless the owner configures a project. |
 
