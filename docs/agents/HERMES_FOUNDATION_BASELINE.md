@@ -27,6 +27,16 @@ Hermes checkout was clean at the exact investigation commit shown above. This
 report records repository paths and symbols inspected at those commits. It
 does not claim every path below has been behaviorally validated.
 
+The inventory source snapshot remains the original `master` commit
+`ed4a5ee09a1b290e60e5a0009cab4d998409a749`. After the first validation run,
+PR #276 (separate blocker issue #275) merged a dependency-only security fix to
+`master` as `aa0d08cd8fe24089e75612e941cedace559649f0`. It updated vulnerable
+Python dependency constraints, the lock and Dockerfile lower bound; it did not
+change Agent/Network source code or the symbols inventoried here. The final
+Compose and local container scans below used the corrected dependencies, and
+PR #276's required checks passed on that code. PR #274's exact-head checks
+remain the final WHF-001 merge gate.
+
 The Hermes reference was fetched and checked out at the exact investigation
 commit in the package, `eb2fe3489fef89981649a559d784ef6098e5e4d4`. The package
 had earlier observed `main` at `5c2fee9c53c12539dfe3c08782337b83984a98fb`; a
@@ -212,7 +222,7 @@ These are actual observations so far; no unrun check is presented as passing.
 | --- | --- | --- |
 | Migration archive integrity | PASS | ZIP SHA-256 matches v1.0 and GitHub issue record; all entries in archive `SHA256SUMS` passed. |
 | Migration package structure | PASS | `python3 tools/validate.py` from extracted archive: 52 unique IDs, 14 waves, 11 specs, valid topological order. Script labels itself structural validation only. |
-| Woobe branch and tree | PASS | Protected integration branch `master`; clean starting tree; source commit and `origin/master` both `ed4a5ee09a1b290e60e5a0009cab4d998409a749`. |
+| Woobe branch and tree | PASS | Protected integration branch `master`; clean initial tree at `ed4a5ee09a1b290e60e5a0009cab4d998409a749`. For final validation, the WHF-001 worktree merged `origin/master` after blocker PR #276; resulting pre-merge master HEAD was `aa0d08cd8fe24089e75612e941cedace559649f0`. |
 | Hermes reference | PASS | Checked out exact v1.0 investigation commit `eb2fe3489fef89981649a559d784ef6098e5e4d4`; root LICENSE is MIT. |
 | Graphify graph/query/path | PASS WITH LIMITS | Graphify 0.9.128 generated the 29,155-node/81,181-edge code-only graph. The API dispatch and Network executor queries ran; one NetworkExecutor→ProjectRAIAgentInvoker path returned a weak `references` path. Dynamic journal injection had no graph path and was verified against source. Graphify output was temporary and not committed. |
 | Python install and quality gate | PASS | `uv sync --frozen --all-groups --extra test` passed on Python 3.14.10. `UV_CACHE_DIR=/tmp/uv-cache uv run --no-sync pytest -q tests/quality_gate`: 85 passed. `--no-sync` and the task-local cache were needed after the default uv cache path proved read-only. |
@@ -221,9 +231,11 @@ These are actual observations so far; no unrun check is presented as passing.
 | Architecture policy | PASS | `PYTHONPATH=tooling/quality-gate/src UV_CACHE_DIR=/tmp/uv-cache uv run --no-sync python -m quality_gate.architecture.checker --policy-dir tooling/quality-gate/src/quality_gate/architecture/policies`: zero violations for Agent, Chat Surface, Core, Identity, Metering, Network, Observability and Package. Python emitted a `runpy` import-order warning; the checker completed with PASS. |
 | Go/CLI validation | PASS | `.github/workflows/tests.yml` pins Go 1.27.1 for CLI commits (`a44c0804143a86576479c5c5e83836c595a496b4`, `813b2d88d5ff2891ca4f9d49b3ffb460264da563`); its `go mod verify` and `go build -trimpath -ldflags ...` steps passed locally with checksum-verified Go 1.27.1. Version JSON reported the pinned Woobe CLI commit. `.github/workflows/quality-gate.yml` separately uses Go 1.25.x for actionlint; `go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -shellcheck= -color` passed locally. |
 | Compose contract and backend mocked suite | PASS | `docker compose -f compose.test.yaml config --quiet` passed. `docker compose -p whf-222-mocked -f compose.test.yaml -f /tmp/whf-dockerfix/compose.override.yaml run --build --rm backend-mocked`: exit 0, 3,175 tests, 10 subtests, 6 warnings in 40.14s. The temporary Docker build override installed the host CA bundle and enabled system certificates for uv; repository Docker/Compose files were unchanged. |
-| Canonical backend Compose | BLOCKED DURING BUILD | `docker compose -f compose.test.yaml up --build --exit-code-from tests tests`: uv could not verify the TLS issuer for `files.pythonhosted.org` (`UnknownIssuer`); no tests started. The host CA bundle was then supplied only through `/tmp/whf-dockerfix/compose.override.yaml` and a temporary BuildKit context. |
-| Trusted-CA full Compose retry | BLOCKED BY HOST DISK | The same `up --build --exit-code-from tests tests` command with `-f /tmp/whf-dockerfix/compose.override.yaml` built the images, then Docker VFS failed to create the full service stack with `no space left on device`. The overlay had about 3.1 GB free before the isolated QA attempt; no full backend integration result is claimed. |
-| Independent fake Agent/Network smoke | BLOCKED BEFORE MIGRATION | QA independently ran `docker compose -p whf-222-qa -f compose.test.yaml -f /tmp/whf-dockerfix/compose.override.yaml -f /tmp/whf-222-qa-artifacts.override.yaml run --build --rm backend-integration sh -ec 'alembic -c packages/woobe-core/alembic.ini upgrade head && python -m pytest -q -s tests/integration/network/test_network_runtime_fake_provider_postgres.py tests/integration/agent/test_network_agent_runtime_bridge.py --junitxml=/artifacts/whf-222-focused.xml'`. Docker exited 1 creating the fake-provider container with `no space left on device`. Alembic and pytest did not start; no IDs, journal observations or JUnit artifact were produced. QA removed only its project containers/network. The full remote PR CI and a successful isolated smoke remain merge gates. |
+| Canonical backend Compose after #275 dependency fix | PASS | Independent QA ran `docker compose --parallel 1 -p whf-275-qa -f compose.test.yaml -f /tmp/whf275-qa-compose.override.yaml up --build --abort-on-container-exit --exit-code-from tests tests`: exit 0. `backend-mocked.xml`: 3,175 passed, 0 failed/skipped. `backend-integration.xml`: 475 total, 391 passed, 84 explicit skips, 0 failed. Skips: 72 CLI E2E tests require a compiled/configured CLI binary; 12 billing/tools cases do not exist in this repository. The image runtime versions were certifi 2026.11.20, dnspython 2.9.2, pymongo 4.20.2 and pypdf 6.21.4. JUnit hashes: mocked `3ecc3a34fb3a2543b5fa464ecfd2bd148518a7cedfc943c7faf72ae054e434c1`; integration `0db0aebe95b8882fc42a16657028ef24b27a9077cfb0614f307cd8b9838f4b77`. |
+| Compose setup limitations (resolved) | PASS ON SERIAL RETRY | Initial build hit Cloud proxy `UnknownIssuer`; retry with only a temporary trusted CA and `UV_SYSTEM_CERTS=true` retained TLS verification. The first parallel VFS build ran out of space before tests started; serial `--parallel 1` retry completed as above. Local service fake-provider routing used `NO_PROXY` in `/tmp` only. The isolated project was removed with `down -v --remove-orphans`. |
+| Additional replay from WHF-001 worktree | BLOCKED BEFORE TESTS | A later replay after merging #276 could not create its isolated Compose stack: Docker VFS exhausted the host disk (77 MB free). Migrations/tests did not start and no artifact was produced. No global Docker cleanup was run. The PASS above is the independent full Compose QA on the same runtime source and corrected lock from merged #276; the remote exact-head PR #274 checks remain mandatory. |
+| Independent fake Agent/Network + journal smoke | PASS | The integration JUnit includes `test_network_runtime_executes_real_agent_against_fake_custom_provider_with_two_commits` in legacy/remote/missing/migrated modes, `test_network_invoker_uses_public_transaction_bounded_agent_runtime`, and `test_redis_buffer_is_persisted_to_mongodb_with_contiguous_watermark`. Assertions verify one fake-provider request, matching invocation/Agent Run identity and two commits (missing config asserts zero calls); the separate Redis/Mongo test checks contiguous journal sequences and terminal watermark. Tests do not print literal UUIDs; no UUIDs are copied into the report. |
+| Container security scan / PR #276 | PASS | The resolved baseline scan found fixed Python dependency findings; separate blocker PR #276 updated constraints, lock and Dockerfile's duplicate pypdf lower bound. Required CI `containers` run `48081853957` built/scanned API, Workers, Web and ChatSurface and passed, including multiarch builds. Local Trivy v0.70.0 with `CRITICAL,HIGH`, `ignore-unfixed` and exit code 1 found no fixable HIGH/CRITICAL in API/Workers. JSON SHA-256: API `8c248a58444c97fc6195a279cf9d1952b32f62b35dc292fb7bc756d1d8bc852`; Workers `ca996a06d6fed44ca2f3989a2d33b14639f12580013018f78fa93dec5c022c31`. PR #274's post-sync checks remain the final gate. |
 | Independent code review | PASS | The independent reviewer raised and rechecked the Go-version, Compose-error and Graphify query-count findings. All were corrected; the final review reported no remaining content findings. |
 | PR #220 | OPEN / overlap found | Head `6318f632bf315f61924df25fe2c96539cda28f6f`; not merged. Revalidate affected source/test observations if it merges. |
 | Kanban board | NOT CONFIGURED | GitHub issue #222 has no project item, labels or milestone. No board was created; use the canonical issue and PR evidence unless the owner configures a project. |
@@ -238,9 +250,9 @@ can inform those decisions, but the report must not be interpreted as their
 approval. WHF-002 remains blocked until the owner records the required
 ratifications.
 
-WHF-001 remains incomplete until the PR head has green required CI, the
-isolated fake Agent/Network smoke succeeds and is independently reviewed, the
-final code review passes, and the target base is rechecked against PR #220.
-The local integration blocker and the absence of Kanban are recorded above;
-no behavior change, deployment, cutover or migration is authorized by this
-inventory.
+WHF-001 remains incomplete until PR #274 is merged and its post-merge smoke
+is verified. Before merge, the exact PR head must have green required CI, a
+successful independent fake Agent/Network smoke and final review; the target
+base was rechecked against still-open PR #220. The original TLS/disk setup
+failures and their successful isolated retry are recorded above. No behavior
+change, deployment, cutover or migration is authorized by this inventory.
