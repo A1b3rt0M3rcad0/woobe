@@ -40,6 +40,7 @@ Keep this file small. It is an index and routing guide, not a duplicate of produ
 - ChatSurface: [docs/runtime/CHAT_SURFACE.md](docs/runtime/CHAT_SURFACE.md)
 - MCP Tools: [docs/runtime/MCP_TOOLS.md](docs/runtime/MCP_TOOLS.md)
 - Provider contributions: [docs/CONTRIBUTING_PROVIDERS.md](docs/CONTRIBUTING_PROVIDERS.md)
+- Hermes foundation migration baseline: [docs/agents/HERMES_FOUNDATION_BASELINE.md](docs/agents/HERMES_FOUNDATION_BASELINE.md)
 - Runbooks: [docs/runbooks/](docs/runbooks/)
 - Performance: [docs/performance/](docs/performance/)
 
