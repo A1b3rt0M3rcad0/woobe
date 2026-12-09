@@ -15,6 +15,7 @@ from collections import Counter
 import json
 import sys
 import threading
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,19 @@ from typing import Any
 HERMES_PIN = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
 PROMPT = "Return the exact phrase: Hermes fake-provider single turn passed."
 EXPECTED = "Hermes fake-provider single turn passed."
+RELEASE_MARKER = "WHF_PROFILE_RELEASE_V1"
+DRAFT_V1_MARKER = "WHF_PROFILE_DRAFT_V1"
+DRAFT_V2_MARKER = "WHF_PROFILE_DRAFT_V2"
+SMOKE_BEHAVIOR = {
+    "schema_version": 1,
+    "objective": "Preserve the profile marker provided in the immutable SOUL asset.",
+    "responsibilities": [],
+    "allowed_behaviors": [],
+    "disallowed_behaviors": [],
+    "operating_instructions": "Use only the synthetic local fake provider.",
+    "response_guidelines": "Be concise.",
+    "additional_instructions": "",
+}
 
 
 class FakeProviderHandler(BaseHTTPRequestHandler):
@@ -31,13 +45,14 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _record_request(self, *, model: Any = None, tools: Any = None) -> None:
+    def _record_request(self, *, model: Any = None, tools: Any = None, messages: Any = None) -> None:
         self.observed_requests.append({
             "method": self.command,
             "path": self.path,
             "host": self.headers.get("Host"),
             "model": model,
             "tools": tools,
+            "messages": messages,
         })
 
     def do_GET(self) -> None:
@@ -47,7 +62,9 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         size = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(size))
-        self._record_request(model=request.get("model"), tools=request.get("tools"))
+        self._record_request(
+            model=request.get("model"), tools=request.get("tools"), messages=request.get("messages")
+        )
         if self.path != "/v1/chat/completions" or request.get("model") != "fake-model":
             self.send_error(404)
             return
@@ -110,21 +127,96 @@ async def _execute(hermes_source: Path, hermes_python: Path, endpoint: str) -> d
     repo_root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo_root / "packages" / "woobe-core" / "src"))
     from modules.agent.infra.execution.hermes_worker_poc.protocol import HermesExecutionEnvelope
+    from modules.agent.infra.execution.hermes_worker_poc.profile_materializer import HermesProfileMaterializer
     from modules.agent.infra.execution.hermes_worker_poc.runner import HermesProcessRunner
+    from modules.agent.infra.execution.hermes_worker_poc.source_pin import verify_registered_hermes_source
 
+    source_fingerprint = verify_registered_hermes_source(hermes_source, HERMES_PIN)
     runner = HermesProcessRunner(python_executable=hermes_python, hermes_source=hermes_source)
-    envelope = HermesExecutionEnvelope(
-        request_id="whf004-fake-provider-smoke",
-        scope_id="synthetic-scope-a",
-        provider="openai",
-        model="fake-model",
-        base_url=endpoint,
-        prompt=PROMPT,
-        deadline_seconds=60.0,
-    )
-    events: list[str] = []
-    result = await runner.execute(envelope, provider_api_key="fake-only-whf004-key", on_event=lambda event: events.append(event.name))
-    return {"status": result.status, "output": result.output, "error_code": result.error_code, "event_names": events}
+    with tempfile.TemporaryDirectory(prefix="whf227-profiles-") as storage_root:
+        materializer = HermesProfileMaterializer(storage_root)
+
+        def source(objective_marker: str) -> dict[str, Any]:
+            behavior = {**SMOKE_BEHAVIOR, "objective": f"{SMOKE_BEHAVIOR['objective']} {objective_marker}"}
+            return {
+                "project_id": "synthetic-project-scope",
+                "agent_id": "synthetic-agent",
+                "provider": "openai",
+                "model": "fake-model",
+                "base_url": endpoint,
+                "name": "Hermes managed profile smoke",
+                "description": "Hermes WHF-006 profile lifecycle fixture",
+                "behavior_spec": behavior,
+                "system_prompt": "",
+            }
+
+        release_snapshot = source(RELEASE_MARKER)
+        frozen_release = materializer.materialize(
+            release_snapshot,
+            release_id="synthetic-release-v1",
+            scope_id="synthetic-session-one",
+            environment="staging",
+            credential_handle="synthetic-credential-handle-release",
+        )
+        draft_snapshot = source(DRAFT_V1_MARKER)
+        draft_v1 = materializer.materialize(
+            draft_snapshot,
+            release_id="synthetic-draft",
+            scope_id="synthetic-session-one",
+            environment="draft",
+            credential_handle="synthetic-credential-handle-draft",
+        )
+        release_digest = frozen_release.asset_digest
+        release_soul = frozen_release.soul_path.read_bytes()
+
+        draft_snapshot["behavior_spec"] = {**SMOKE_BEHAVIOR, "objective": f"Updated {DRAFT_V2_MARKER}"}
+        draft_v2 = materializer.materialize(
+            draft_snapshot,
+            release_id="synthetic-draft",
+            scope_id="synthetic-session-one",
+            environment="draft",
+            credential_handle="synthetic-credential-handle-draft",
+        )
+        if frozen_release.asset_digest != release_digest or frozen_release.soul_path.read_bytes() != release_soul:
+            raise SystemExit("editing Draft mutated immutable Release assets")
+        if draft_v1.asset_digest == draft_v2.asset_digest or draft_v1.state_root == draft_v2.state_root:
+            raise SystemExit("a changed Draft reused its previous profile revision/state root")
+
+        events: list[str] = []
+        results = []
+        for request_id, scope_id, profile in (
+            ("whf227-release-run", "synthetic-scope-release", frozen_release),
+            ("whf227-draft-run", "synthetic-scope-draft", draft_v2),
+        ):
+            envelope = HermesExecutionEnvelope(
+                request_id=request_id,
+                scope_id=scope_id,
+                provider="openai",
+                model="fake-model",
+                base_url=endpoint,
+                prompt=PROMPT,
+                deadline_seconds=60.0,
+            )
+            result = await runner.execute(
+                envelope,
+                provider_api_key="fake-only-whf227-key",
+                profile=profile,
+                on_event=lambda event: events.append(event.name),
+            )
+            results.append(result)
+        materializer.cleanup_scope(frozen_release)
+        materializer.cleanup_scope(draft_v1)
+        materializer.cleanup_scope(draft_v2)
+    return {
+        "statuses": [result.status for result in results],
+        "outputs": [result.output for result in results],
+        "error_codes": [result.error_code for result in results],
+        "event_names": events,
+        "release_digest": release_digest,
+        "draft_v1_digest": draft_v1.asset_digest,
+        "draft_v2_digest": draft_v2.asset_digest,
+        "hermes_source_python_sha256": source_fingerprint,
+    }
 
 
 def main() -> int:
@@ -156,15 +248,15 @@ def main() -> int:
     ]
     request_counts = Counter((request["method"], request["path"]) for request in requests)
     expected_request_counts = Counter({
-        ("GET", "/api/v1/models"): 1,
-        ("GET", "/api/tags"): 1,
-        ("GET", "/v1/props"): 1,
-        ("GET", "/props"): 1,
-        ("GET", "/version"): 1,
-        ("GET", "/v1/models"): 2,
-        ("GET", "/models"): 1,
-        ("POST", "/api/show"): 1,
-        ("POST", "/v1/chat/completions"): 1,
+        ("GET", "/api/v1/models"): 2,
+        ("GET", "/api/tags"): 2,
+        ("GET", "/v1/props"): 2,
+        ("GET", "/props"): 2,
+        ("GET", "/version"): 2,
+        ("GET", "/v1/models"): 4,
+        ("GET", "/models"): 2,
+        ("POST", "/api/show"): 2,
+        ("POST", "/v1/chat/completions"): 2,
     })
     if request_counts != expected_request_counts:
         raise SystemExit(f"unexpected fake-endpoint probe set or count; observed={requests}")
@@ -173,14 +265,18 @@ def main() -> int:
         raise SystemExit(f"a Hermes request reached a host other than the fake provider {expected_host}: {requests}")
     if chat_requests[0]["tools"] not in (None, []):
         raise SystemExit("Hermes exposed tools to the fake provider")
-    if summary["status"] != "completed" or summary["output"] != EXPECTED:
-        raise SystemExit(
-            "Hermes POC smoke failed with "
-            f"status={summary['status']}, code={summary['error_code']}, chat_request={chat_requests[0]}"
-        )
-    if summary["event_names"] != ["worker.started"]:
+    if summary["statuses"] != ["completed", "completed"] or summary["outputs"] != [EXPECTED, EXPECTED]:
+        raise SystemExit(f"Hermes profile smoke failed: {summary}, chat_requests={chat_requests}")
+    prompt_payloads = [json.dumps(request["messages"], ensure_ascii=False) for request in chat_requests]
+    if not any(RELEASE_MARKER in payload for payload in prompt_payloads):
+        raise SystemExit("the frozen Release SOUL was not loaded into the Hermes request")
+    if not any(DRAFT_V2_MARKER in payload for payload in prompt_payloads):
+        raise SystemExit("the updated Draft SOUL was not loaded after restarting the worker")
+    if any(DRAFT_V1_MARKER in payload for payload in prompt_payloads):
+        raise SystemExit("the superseded Draft SOUL leaked into a worker")
+    if summary["event_names"] != ["worker.started", "worker.started"]:
         raise SystemExit(f"Hermes POC smoke emitted unexpected events: {summary['event_names']}")
-    summary.pop("error_code")
+    summary.pop("error_codes")
     print(json.dumps({
         "hermes_commit": HERMES_PIN,
         "fake_provider_host": expected_host,

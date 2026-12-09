@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,36 @@ def _write_result(envelope: HermesExecutionEnvelope, result: HermesExecutionResu
     _emit(result.to_mapping())
 
 
+def _load_profile_soul() -> str | None:
+    """Read the parent-materialized SOUL without enabling Hermes' ambient context loader."""
+    hermes_home = os.environ.get("HERMES_HOME")
+    if not hermes_home:
+        return None
+    home = Path(hermes_home)
+    if home.is_symlink() or not home.is_dir():
+        raise ValueError("materialized Hermes home is invalid")
+    soul_path = home / "SOUL.md"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(soul_path, flags)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FRAME_BYTES:
+            raise ValueError("materialized Hermes SOUL is not a bounded file")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, min(8192, MAX_FRAME_BYTES + 1 - total)):
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_FRAME_BYTES:
+                raise ValueError("materialized Hermes SOUL exceeds the size limit")
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+
 def main() -> int:
     try:
         request_bytes = sys.stdin.buffer.readline(MAX_FRAME_BYTES + 1)
@@ -79,6 +110,8 @@ def main() -> int:
         with contextlib.redirect_stdout(sys.stderr):
             from run_agent import AIAgent  # pyright: ignore[reportMissingImports]
 
+            profile_soul = _load_profile_soul()
+
             agent = AIAgent(
                 base_url=envelope.base_url,
                 api_key=os.environ["OPENAI_API_KEY"],
@@ -88,6 +121,7 @@ def main() -> int:
                 enabled_toolsets=[],
                 disabled_toolsets=[],
                 quiet_mode=True,
+                ephemeral_system_prompt=profile_soul,
                 skip_context_files=True,
                 load_soul_identity=False,
                 skip_memory=True,
