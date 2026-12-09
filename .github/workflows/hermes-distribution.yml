@@ -1,0 +1,312 @@
+name: Hermes distribution
+
+on:
+  pull_request:
+    branches: [development, master]
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - '.github/workflows/hermes-distribution.yml'
+      - 'scripts/ci/hermes_distribution_overlay.nix'
+      - 'scripts/ci/verify_hermes_distribution.py'
+      - 'tests/unit/test_hermes_distribution_evidence.py'
+      - 'docs/agents/hermes-foundation/WHF-003-DISTRIBUTION.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  distribution:
+    name: hermes-distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      HERMES_SOURCE: .hermes-upstream
+      EVIDENCE_DIR: .test-artifacts/hermes-distribution
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: NousResearch/hermes-agent
+          ref: v1.0.0
+          path: .hermes-upstream
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+
+      - name: Verify pinned-source evidence tests
+        run: python -m unittest tests.unit.test_hermes_distribution_evidence -v
+
+      - name: Verify Hermes source, lockfiles, plugins, and legal texts
+        run: |
+          set -euo pipefail
+          python scripts/ci/verify_hermes_distribution.py \
+            --source "$HERMES_SOURCE" \
+            --source-only \
+            --evidence-dir "$EVIDENCE_DIR/source"
+
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            sandbox = true
+
+      - name: Resolve the pinned Hermes Python runtime
+        id: python
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/$EVIDENCE_DIR"
+          version_value="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-python-version.txt"
+          version_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-python-version.log"
+          if nix eval --raw .#packages.x86_64-linux.minimal.passthru.python.version > "$version_value" 2> "$version_log"; then
+            nix_version="$(tr -d '\r\n' < "$version_value")"
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$version_log" | tail -c 1200)"
+            printf '::error title=Hermes Python evaluation failed::%s\n' "$detail"
+            cat "$version_log"
+            exit "$status"
+          fi
+          if [[ -z "$nix_version" ]]; then
+            detail="$(cat "$version_value" "$version_log" | tr '\n' ' ' | tail -c 1200)"
+            printf '::error title=Hermes Python version missing from Nix evaluation::%s\n' "$detail"
+            cat "$version_value"
+            cat "$version_log"
+            exit 1
+          fi
+          if [[ ! "$nix_version" =~ ^3\.14\.[0-9]+(\+[[:alnum:].-]+)?$ ]]; then
+            printf '::error title=Unexpected Hermes Python::expected a 3.14.x runtime, observed %s\n' "$nix_version"
+            exit 1
+          fi
+          printf 'python_version=%s\n' "$nix_version" >> "$GITHUB_OUTPUT"
+
+      - name: Build the upstream minimal distribution with locked inputs
+        id: build
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          build_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-build.log"
+          if nix build --no-link --no-update-lock-file --no-write-lock-file --print-out-paths .#minimal > "$build_log" 2>&1; then
+            output_path="$(grep -E '^/nix/store/' "$build_log" | tail -n 1 || true)"
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$build_log" | tail -c 1200)"
+            printf '::error title=Hermes Nix build failed::%s\n' "$detail"
+            cat "$build_log"
+            exit "$status"
+          fi
+          if [[ -z "$output_path" || ! -d "$output_path" ]]; then
+            detail="$(tr '\n' ' ' < "$build_log" | tail -c 1200)"
+            printf '::error title=Hermes Nix output missing::%s\n' "$detail"
+            exit 1
+          fi
+          printf 'output_path=%s\n' "$output_path" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-output-path.txt"
+
+      - name: Record the upstream minimal closure and NAR hashes
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          output_path='${{ steps.build.outputs.output_path }}'
+          closure_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-closure.log"
+          if nix path-info --recursive --json "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-closure.json" 2> "$closure_log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$closure_log" | tail -c 1200)"
+            printf '::error title=Nix closure query failed::%s\n' "$detail"
+            cat "$closure_log"
+            exit "$status"
+          fi
+          if nix hash path --type sha256 --base16 "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-output-nar-sha256.txt" 2> "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-hash.log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-hash.log" | tail -c 1200)"
+            printf '::error title=Nix output hash failed::%s\n' "$detail"
+            cat "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-hash.log"
+            exit "$status"
+          fi
+
+      - name: Assemble and verify the licensed Hermes distribution
+        id: distribution
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/$EVIDENCE_DIR"
+          python_version='${{ steps.python.outputs.python_version }}'
+          if [[ -z "$python_version" ]]; then
+            printf '::error title=Hermes Python output missing::the Nix runtime version step produced no output\n'
+            exit 1
+          fi
+          bundle_root="$(mktemp -d "$RUNNER_TEMP/hermes-bundle.XXXXXX")"
+          trap 'rm -rf "$bundle_root"' EXIT
+          bundle="$bundle_root/hermes-distribution"
+          payload_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/payload-verification.log"
+          if {
+            python scripts/ci/verify_hermes_distribution.py \
+              --source "$HERMES_SOURCE" \
+              --prepare-from '${{ steps.build.outputs.output_path }}' \
+              --prepare-to "$bundle" \
+              --evidence-dir "$EVIDENCE_DIR" &&
+            distribution_path="$(HERMES_FLAKE="$GITHUB_WORKSPACE/.hermes-upstream" HERMES_BUNDLE="$bundle" nix build --impure --no-link --no-update-lock-file --no-write-lock-file --print-out-paths --file scripts/ci/hermes_distribution_overlay.nix)" &&
+            test -d "$distribution_path/share/hermes-agent" &&
+            python scripts/ci/verify_hermes_distribution.py \
+              --source "$HERMES_SOURCE" \
+              --artifact "$distribution_path" \
+              --python-version "$python_version" \
+              --evidence-dir "$EVIDENCE_DIR" &&
+            printf 'distribution_path=%s\n' "$distribution_path" >> "$GITHUB_OUTPUT" &&
+            printf '%s\n' "$distribution_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-output-path.txt"
+          } > "$payload_log" 2>&1; then
+            cat "$payload_log"
+          else
+            status=$?
+            detail="$(tr '\r\n' '  ' < "$payload_log" | tail -c 1800)"
+            printf '::error title=Hermes payload verification failed::%s\n' "$detail"
+            cat "$payload_log"
+            exit "$status"
+          fi
+
+      - name: Record the final distribution closure and NAR hash
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          distribution_path='${{ steps.distribution.outputs.distribution_path }}'
+          closure_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-closure.log"
+          if nix path-info --recursive --json "$distribution_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-closure.json" 2> "$closure_log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$closure_log" | tail -c 1200)"
+            printf '::error title=Hermes distribution closure query failed::%s\n' "$detail"
+            cat "$closure_log"
+            exit "$status"
+          fi
+          if nix hash path --type sha256 --base16 "$distribution_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-nar-sha256.txt" 2> "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-hash.log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-hash.log" | tail -c 1200)"
+            printf '::error title=Hermes distribution NAR hash failed::%s\n' "$detail"
+            cat "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-hash.log"
+            exit "$status"
+          fi
+
+      - name: Generate SPDX SBOM for the realized Nix runtime closure
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          sbom_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/sbomnix.log"
+          if nix run github:tiiuae/sbomnix/ba477ebb5b819adb731168ee47d36ce4b43807d5#sbomnix -- \
+            '${{ steps.distribution.outputs.distribution_path }}' \
+            --spdx "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.spdx.json" \
+            --cdx "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.cdx.json" \
+            --csv "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.csv" \
+            > "$sbom_log" 2>&1 &&
+            test -s "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.spdx.json"; then
+            cat "$sbom_log"
+          else
+            status=$?
+            detail="$(tr '\r\n' '  ' < "$sbom_log" | tail -c 1800)"
+            printf '::error title=Hermes SBOM generation failed::%s\n' "$detail"
+            cat "$sbom_log"
+            exit "$status"
+          fi
+          sbomnix_lock="$(mktemp)"
+          trap 'rm -f "$sbomnix_lock"' EXIT
+          curl -fsSL --max-time 30 \
+            'https://raw.githubusercontent.com/tiiuae/sbomnix/ba477ebb5b819adb731168ee47d36ce4b43807d5/flake.lock' \
+            -o "$sbomnix_lock"
+          printf '%s  %s\n' \
+            '314d3aafe34797ce7dfbea28ca5f6a537f7917c15c9357182f55102891cdea95' \
+            "$sbomnix_lock" \
+            | sha256sum --check --status
+          printf '%s\n' \
+            'sbomnix_commit=ba477ebb5b819adb731168ee47d36ce4b43807d5' \
+            'sbomnix_flake_lock_sha256=314d3aafe34797ce7dfbea28ca5f6a537f7917c15c9357182f55102891cdea95' \
+            > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/sbom-generator.txt"
+          printf '%s  flake.lock\n' \
+            'f58b8a4f5191671555507b1d3e852e6b535b6cfd441d2177ced0860de5123055' \
+            | sha256sum --check --status
+
+      - name: Render dependency license inventory
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          sbom_path = Path('.test-artifacts/hermes-distribution/hermes-nix-closure.spdx.json')
+          sbom = json.loads(sbom_path.read_text(encoding='utf-8'))
+          packages = [item for item in sbom.get('packages', []) if isinstance(item, dict)]
+          rows = sorted({
+              (
+                  str(item.get('name') or 'NOASSERTION'),
+                  str(item.get('versionInfo') or 'NOASSERTION'),
+                  str(item.get('licenseDeclared') or 'NOASSERTION'),
+                  str(item.get('licenseConcluded') or 'NOASSERTION'),
+              )
+              for item in packages
+          })
+          output = Path('.test-artifacts/hermes-distribution/THIRD_PARTY_INVENTORY.md')
+          lines = [
+              '# Hermes isolated distribution dependency inventory',
+              '',
+              'Generated from the SPDX SBOM for the exact Nix output and its discovered package metadata.',
+              'Review `NOASSERTION` values against original package license text before any further redistribution.',
+              'All files under `plugins/`, including the Hermes Achievements subtree without a `plugin.yaml`, are mapped in `hermes-plugin-file-inventory.csv`.',
+              '',
+              '| Package | Version | Declared license | Concluded license |',
+              '| --- | --- | --- | --- |',
+          ]
+          for row in rows:
+              values = [value.replace('|', '\\|').replace('\n', ' ') for value in row]
+              lines.append('| ' + ' | '.join(values) + ' |')
+          lines.extend(['', f'Packages found: {len(packages)}', ''])
+          output.write_text('\n'.join(lines), encoding='utf-8')
+          print(f'SBOM package records: {len(packages)}')
+          print(f'Package records missing a license conclusion: {sum(1 for row in rows if row[3] == "NOASSERTION")}')
+          PY
+
+      - name: Smoke hermes CLI with no credentials and no network
+        run: |
+          set -euo pipefail
+          docker build --quiet --tag whf-hermes-smoke:local - <<'DOCKER'
+          FROM scratch
+          DOCKER
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --volume /nix/store:/nix/store:ro \
+            --env HOME=/tmp \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint '${{ steps.distribution.outputs.distribution_path }}/bin/hermes' \
+            whf-hermes-smoke:local --help \
+            > "$EVIDENCE_DIR/hermes-help.txt"
+          test -s "$EVIDENCE_DIR/hermes-help.txt"
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --volume /nix/store:/nix/store:ro \
+            --env HOME=/tmp \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint '${{ steps.distribution.outputs.distribution_path }}/bin/hermes' \
+            whf-hermes-smoke:local --version \
+            > "$EVIDENCE_DIR/hermes-version.txt"
+          grep -F "Python: ${{ steps.python.outputs.python_version }}" "$EVIDENCE_DIR/hermes-version.txt"
+
+      - name: Upload exact-head distribution evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: hermes-distribution-evidence
+          path: .test-artifacts/hermes-distribution/
+          if-no-files-found: warn
+          retention-days: 7
