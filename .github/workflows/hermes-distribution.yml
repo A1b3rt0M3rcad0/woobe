@@ -139,10 +139,15 @@ jobs:
       - name: Verify built payload and write distribution inventories
         run: |
           set -euo pipefail
+          python_version='${{ steps.python.outputs.python_version }}'
+          if [[ -z "$python_version" ]]; then
+            printf '::error title=Hermes Python output missing::the Nix runtime version step produced no output\n'
+            exit 1
+          fi
           python scripts/ci/verify_hermes_distribution.py \
             --source "$HERMES_SOURCE" \
             --artifact '${{ steps.build.outputs.output_path }}' \
-            --python-version '${{ steps.build.outputs.python_version }}' \
+            --python-version "$python_version" \
             --evidence-dir "$EVIDENCE_DIR"
 
       - name: Generate SPDX SBOM for the realized Nix runtime closure
