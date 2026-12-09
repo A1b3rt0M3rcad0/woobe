@@ -155,15 +155,15 @@ jobs:
               --source "$HERMES_SOURCE" \
               --prepare-from '${{ steps.build.outputs.output_path }}' \
               --prepare-to "$bundle" \
-              --evidence-dir "$EVIDENCE_DIR"
-            distribution_path="$(nix-store --add "$bundle")"
-            test -d "$distribution_path/share/hermes-agent"
+              --evidence-dir "$EVIDENCE_DIR" &&
+            distribution_path="$(nix-store --add "$bundle")" &&
+            test -d "$distribution_path/share/hermes-agent" &&
             python scripts/ci/verify_hermes_distribution.py \
               --source "$HERMES_SOURCE" \
               --artifact "$distribution_path" \
               --python-version "$python_version" \
-              --evidence-dir "$EVIDENCE_DIR"
-            printf 'distribution_path=%s\n' "$distribution_path" >> "$GITHUB_OUTPUT"
+              --evidence-dir "$EVIDENCE_DIR" &&
+            printf 'distribution_path=%s\n' "$distribution_path" >> "$GITHUB_OUTPUT" &&
             printf '%s\n' "$distribution_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-output-path.txt"
           } > "$payload_log" 2>&1; then
             cat "$payload_log"
@@ -204,12 +204,22 @@ jobs:
         working-directory: .hermes-upstream
         run: |
           set -euo pipefail
-          nix run github:tiiuae/sbomnix/ba477ebb5b819adb731168ee47d36ce4b43807d5#sbomnix -- \
+          sbom_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/sbomnix.log"
+          if nix run github:tiiuae/sbomnix/ba477ebb5b819adb731168ee47d36ce4b43807d5#sbomnix -- \
             '${{ steps.distribution.outputs.distribution_path }}' \
             --spdx "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.spdx.json" \
             --cdx "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.cdx.json" \
-            --csv "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.csv"
-          test -s "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.spdx.json"
+            --csv "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.csv" \
+            > "$sbom_log" 2>&1 &&
+            test -s "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.spdx.json"; then
+            cat "$sbom_log"
+          else
+            status=$?
+            detail="$(tr '\r\n' '  ' < "$sbom_log" | tail -c 1800)"
+            printf '::error title=Hermes SBOM generation failed::%s\n' "$detail"
+            cat "$sbom_log"
+            exit "$status"
+          fi
           sbomnix_lock="$(mktemp)"
           trap 'rm -f "$sbomnix_lock"' EXIT
           curl -fsSL --max-time 30 \
