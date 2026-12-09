@@ -14,6 +14,9 @@ from modules.agent.application.dtos.rag_config_dtos import RAGRuntimeConfig
 from modules.agent.application.execution_strategy_config import (
     execution_strategy_from_runtime_config,
 )
+from modules.agent.application.interfaces.engine_registry import (
+    canonicalize_engine_runtime_config,
+)
 from modules.agent.application.interfaces.repositories import AgentReleaseRepository
 from modules.agent.application.knowledge_strategy_config import (
     knowledge_strategy_from_runtime_config,
@@ -47,6 +50,7 @@ def _canonical_runtime_config(value) -> dict:
     if "knowledge_strategy" in runtime_config:
         runtime_config["knowledge_strategy"] = knowledge_strategy
     runtime_config = canonicalize_context_runtime_config(runtime_config)
+    runtime_config = canonicalize_engine_runtime_config(runtime_config)
     raw_rag = runtime_config.get("rag")
     runtime_config["rag"] = RAGRuntimeConfig.model_validate(
         raw_rag if isinstance(raw_rag, dict) else {}

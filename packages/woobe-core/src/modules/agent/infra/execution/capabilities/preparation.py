@@ -10,6 +10,14 @@ from modules.agent.application.interfaces.context_policy import resolve_context_
 from modules.agent.application.interfaces.execution import InstrumentedExecution
 from modules.agent.application.interfaces.execution_context import current_execution
 from modules.agent.application.interfaces.execution_strategy import ExecutionStrategyRequest
+from modules.agent.application.interfaces.engine_registry import (
+    DEFAULT_ENGINE_ID,
+    build_engine_registry,
+)
+from modules.agent.application.interfaces.model_compatibility import (
+    ModelExecutionCompatibilityResolver,
+    RuntimeCompatibilityRequest,
+)
 from modules.agent.application.interfaces.knowledge import KnowledgeStrategy
 from modules.agent.application.interfaces.model_spec_compatibility import LegacyModelSpecResolver
 from modules.agent.domain.model_spec import ModelSpec
@@ -74,6 +82,14 @@ class PreparedExecution:
     def context_assembler(self) -> ContextManager | None:
         """Legacy compatibility view; internal code uses context_manager."""
         return self.context_manager
+
+
+class IncompatibleEngineModelError(ValueError):
+    """The selected engine cannot use the Agent's normalized ModelSpec."""
+
+
+class EngineRuntimeUnavailableError(RuntimeError):
+    """A valid pinned candidate has no executable Woobe adapter in this release."""
 
 
 def configure_skill_runtime(
@@ -216,14 +232,16 @@ def _prepare_tools(
     runtime_config: Any,
 ) -> _PreparedTools:
     agent = request.agent
+    snapshots_resolver = _skill_snapshots_resolver
+    skill_runtime_factory = _skill_runtime_factory
     has_skill_config = (
         isinstance(runtime_config, dict)
         and bool(runtime_config.get("skills"))
     )
     if has_skill_config:
-        if _skill_snapshots_resolver is None or _skill_runtime_factory is None:
+        if snapshots_resolver is None or skill_runtime_factory is None:
             raise RuntimeError("Skill runtime dependencies were not configured")
-        snapshots = _skill_snapshots_resolver(runtime_config, agent.project_id)
+        snapshots = snapshots_resolver(runtime_config, agent.project_id)
     else:
         snapshots = []
 
@@ -248,7 +266,9 @@ def _prepare_tools(
     if policy is None or context is None:
         raise RuntimeError("Skills require a prepared execution context and policy")
 
-    skill_runtime = _skill_runtime_factory(snapshots, policy, set(name_to_id))
+    if skill_runtime_factory is None:
+        raise RuntimeError("Skill runtime dependencies were not configured")
+    skill_runtime = skill_runtime_factory(snapshots, policy, set(name_to_id))
     collisions = set(name_to_id).intersection(skill_runtime.mapping)
     if collisions:
         raise ValueError(
@@ -496,6 +516,27 @@ def prepare_execution(request: ExecutionStrategyRequest) -> PreparedExecution:
         if isinstance(raw_runtime_config, dict)
         else {}
     )
+    # Validate the exact snapshot pin and model semantics before any provider factory
+    # can create an SDK client. Hermes remains opt-in and unavailable until WHF-009.
+    engine = build_engine_registry().resolve_runtime_config(runtime_config)
+    if engine.engine_id != DEFAULT_ENGINE_ID:
+        report = ModelExecutionCompatibilityResolver().resolve(
+            RuntimeCompatibilityRequest(
+                model=model_spec,
+                execution=engine.compatibility,
+                required_input_modalities=frozenset({"text"}),
+                required_output_modalities=frozenset({"text"}),
+            )
+        )
+        if not report.compatible:
+            codes = ", ".join(issue.code for issue in report.errors)
+            raise IncompatibleEngineModelError(
+                "Selected engine is incompatible with Agent ModelSpec"
+                + (f": {codes}" if codes else "")
+            )
+        raise EngineRuntimeUnavailableError(
+            "The pinned Hermes engine has no executable Woobe adapter yet"
+        )
     tools = _prepare_tools(request, runtime_config)
     pricing_snapshot = _primary_pricing_snapshot(request)
     effective_output_tokens = resolve_effective_output_tokens(
