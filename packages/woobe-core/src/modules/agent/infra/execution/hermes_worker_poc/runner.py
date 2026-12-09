@@ -19,6 +19,8 @@ from .protocol import (
     HermesProtocolError,
     parse_json_frame,
 )
+from .profile_materializer import HermesMaterializedProfile, HermesProfileError
+from .source_pin import HermesSourcePinError, verify_registered_hermes_source
 
 EventCallback = Callable[[HermesExecutionEvent], object | Awaitable[object]]
 MAX_STDERR_BYTES = 32 * 1024
@@ -75,6 +77,7 @@ class HermesProcessRunner:
         *,
         provider_api_key: str,
         on_event: EventCallback | None = None,
+        profile: HermesMaterializedProfile | None = None,
     ) -> HermesExecutionResult:
         if not Path(self.python_executable).is_file() or not self.hermes_source.is_dir() or not self.worker_entrypoint.is_file():
             raise HermesWorkerError("worker configuration is unavailable")
@@ -84,6 +87,21 @@ class HermesProcessRunner:
             raise HermesWorkerError("provider credential is invalid")
         if "\x00" in provider_api_key or "\n" in provider_api_key or "\r" in provider_api_key:
             raise HermesWorkerError("provider credential is invalid")
+        if profile is not None:
+            if (
+                profile.provider != envelope.provider
+                or profile.model != envelope.model
+                or profile.base_url != envelope.base_url
+            ):
+                raise HermesWorkerError("materialized profile does not match the request model")
+            try:
+                profile.verify()
+            except HermesProfileError as exc:
+                raise HermesWorkerError("materialized profile failed verification") from exc
+            try:
+                verify_registered_hermes_source(self.hermes_source, profile.engine_revision)
+            except HermesSourcePinError as exc:
+                raise HermesWorkerError("Hermes source does not match the materialized engine revision") from exc
 
         request_mapping = envelope.to_mapping()
         request_line = envelope.to_json_line().encode("utf-8")
@@ -93,11 +111,22 @@ class HermesProcessRunner:
         run_root = Path(tempfile.mkdtemp(prefix="hermes-poc-", dir=self.isolation_parent))
         os.chmod(run_root, 0o700)
         home = run_root / "home"
-        hermes_home = run_root / "hermes-home"
+        hermes_home = profile.state_root if profile is not None else run_root / "hermes-home"
         workdir = run_root / "work"
-        for directory in (home, hermes_home, workdir):
+        for directory in (home, workdir):
             directory.mkdir(mode=0o700)
-        env = self._child_environment(home=home, hermes_home=hermes_home, workdir=workdir, provider_api_key=provider_api_key)
+        if profile is None:
+            hermes_home.mkdir(mode=0o700)
+            xdg_state_home = home / ".local" / "state"
+        else:
+            xdg_state_home = Path(profile.runtime_environment["XDG_STATE_HOME"])
+        env = self._child_environment(
+            home=home,
+            hermes_home=hermes_home,
+            xdg_state_home=xdg_state_home,
+            workdir=workdir,
+            provider_api_key=provider_api_key,
+        )
 
         proc: asyncio.subprocess.Process | None = None
         spawn_task: asyncio.Task[asyncio.subprocess.Process] | None = None
@@ -184,6 +213,7 @@ class HermesProcessRunner:
         *,
         home: Path,
         hermes_home: Path,
+        xdg_state_home: Path,
         workdir: Path,
         provider_api_key: str,
     ) -> dict[str, str]:
@@ -199,7 +229,7 @@ class HermesProcessRunner:
             "TMPDIR": str(workdir),
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_CACHE_HOME": str(home / ".cache"),
-            "XDG_STATE_HOME": str(home / ".local" / "state"),
+            "XDG_STATE_HOME": str(xdg_state_home),
             "PYTHONPATH": str(self.hermes_source),
             "PYTHONNOUSERSITE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
