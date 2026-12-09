@@ -129,7 +129,9 @@ async def _execute(hermes_source: Path, hermes_python: Path, endpoint: str) -> d
     from modules.agent.infra.execution.hermes_worker_poc.protocol import HermesExecutionEnvelope
     from modules.agent.infra.execution.hermes_worker_poc.profile_materializer import HermesProfileMaterializer
     from modules.agent.infra.execution.hermes_worker_poc.runner import HermesProcessRunner
+    from modules.agent.infra.execution.hermes_worker_poc.source_pin import verify_registered_hermes_source
 
+    source_fingerprint = verify_registered_hermes_source(hermes_source, HERMES_PIN)
     runner = HermesProcessRunner(python_executable=hermes_python, hermes_source=hermes_source)
     with tempfile.TemporaryDirectory(prefix="whf227-profiles-") as storage_root:
         materializer = HermesProfileMaterializer(storage_root)
@@ -213,6 +215,7 @@ async def _execute(hermes_source: Path, hermes_python: Path, endpoint: str) -> d
         "release_digest": release_digest,
         "draft_v1_digest": draft_v1.asset_digest,
         "draft_v2_digest": draft_v2.asset_digest,
+        "hermes_source_python_sha256": source_fingerprint,
     }
 
 

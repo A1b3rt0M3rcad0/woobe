@@ -24,8 +24,13 @@ from typing import Any
 from uuid import UUID
 
 from modules.agent.application.dtos.behavior_dtos import canonicalize_behavior_spec
+from modules.agent.application.interfaces.engine_registry import HERMES_ENGINE_REVISION
 from modules.agent.domain.system_instructions import assemble_canonical_system_instructions
 from modules.agent.infra.execution.hermes_worker_poc.protocol import HermesProtocolError, _loopback_base_url
+from modules.agent.infra.execution.hermes_worker_poc.source_pin import (
+    HermesSourcePinError,
+    registered_source_fingerprint,
+)
 
 PROFILE_SCHEMA_VERSION = 1
 PROFILE_ENGINE = "hermes"
@@ -158,6 +163,7 @@ class HermesMaterializedProfile:
     asset_digest: str
     scope_digest: str
     engine_revision: str
+    engine_source_sha256: str
     provider: str
     model: str
     base_url: str
@@ -186,6 +192,12 @@ class HermesMaterializedProfile:
         }
 
     def verify(self) -> bool:
+        try:
+            expected_source_sha256 = registered_source_fingerprint(self.engine_revision)
+        except HermesSourcePinError as exc:
+            raise HermesProfileError("materialized profile engine revision is not registered") from exc
+        if self.engine_source_sha256 != expected_source_sha256:
+            raise HermesProfileError("materialized profile engine source digest is invalid")
         if self.storage_root.is_symlink() or not self.storage_root.is_dir():
             raise HermesProfilePathError("materialized profile storage root is missing or symlinked")
         root = self.storage_root.resolve(strict=True)
@@ -240,11 +252,14 @@ class HermesMaterializedProfile:
         manifest = json.loads(home_manifest_bytes)
         if (
             asset_manifest.get("asset_digest") != self.asset_digest
+            or asset_manifest.get("engine_revision") != self.engine_revision
+            or asset_manifest.get("engine_source_sha256") != self.engine_source_sha256
             or asset_manifest.get("config_sha256") != _digest(asset_config)
             or asset_manifest.get("soul_sha256") != _digest(asset_soul)
             or manifest.get("asset_digest") != self.asset_digest
             or manifest.get("scope_digest") != self.scope_digest
             or manifest.get("engine_revision") != self.engine_revision
+            or manifest.get("engine_source_sha256") != self.engine_source_sha256
             or manifest.get("provider") != self.provider
             or manifest.get("model") != self.model
             or manifest.get("base_url") != self.base_url
@@ -277,7 +292,7 @@ class HermesProfileMaterializer:
         scope_id: str,
         environment: str,
         credential_handle: str,
-        engine_revision: str = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
+        engine_revision: str = HERMES_ENGINE_REVISION,
     ) -> HermesMaterializedProfile:
         if not isinstance(snapshot, Mapping):
             raise HermesProfileError("profile source snapshot must be a mapping")
@@ -290,6 +305,11 @@ class HermesProfileMaterializer:
             raise HermesProfileError("credential handle reference is invalid")
         if not isinstance(engine_revision, str) or not re.fullmatch(r"[A-Fa-f0-9]{40}", engine_revision):
             raise HermesProfileError("Hermes engine revision must be a pinned commit")
+        normalized_engine_revision = engine_revision.lower()
+        try:
+            engine_source_sha256 = registered_source_fingerprint(normalized_engine_revision)
+        except HermesSourcePinError as exc:
+            raise HermesProfileError("Hermes engine revision is not registered") from exc
 
         project_ref = _reference(snapshot.get("project_id"), "Project reference")
         agent_ref = _reference(snapshot.get("agent_id"), "Agent reference")
@@ -338,7 +358,8 @@ class HermesProfileMaterializer:
         identity = {
             "schema_version": PROFILE_SCHEMA_VERSION,
             "engine": PROFILE_ENGINE,
-            "engine_revision": engine_revision.lower(),
+            "engine_revision": normalized_engine_revision,
+            "engine_source_sha256": engine_source_sha256,
             "environment": environment,
             "provider": provider,
             "model": model,
@@ -384,7 +405,8 @@ class HermesProfileMaterializer:
             storage_root=self.root,
             asset_digest=asset_digest,
             scope_digest=scope_digest,
-            engine_revision=engine_revision.lower(),
+            engine_revision=normalized_engine_revision,
+            engine_source_sha256=engine_source_sha256,
             provider=provider,
             model=model,
             base_url=base_url,

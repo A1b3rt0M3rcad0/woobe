@@ -20,6 +20,7 @@ from .protocol import (
     parse_json_frame,
 )
 from .profile_materializer import HermesMaterializedProfile, HermesProfileError
+from .source_pin import HermesSourcePinError, verify_registered_hermes_source
 
 EventCallback = Callable[[HermesExecutionEvent], object | Awaitable[object]]
 MAX_STDERR_BYTES = 32 * 1024
@@ -97,6 +98,10 @@ class HermesProcessRunner:
                 profile.verify()
             except HermesProfileError as exc:
                 raise HermesWorkerError("materialized profile failed verification") from exc
+            try:
+                verify_registered_hermes_source(self.hermes_source, profile.engine_revision)
+            except HermesSourcePinError as exc:
+                raise HermesWorkerError("Hermes source does not match the materialized engine revision") from exc
 
         request_mapping = envelope.to_mapping()
         request_line = envelope.to_json_line().encode("utf-8")

@@ -11,13 +11,15 @@ from pathlib import Path
 
 import pytest
 
+from modules.agent.application.interfaces.engine_registry import HERMES_ENGINE_REVISION
 from modules.agent.infra.execution.hermes_worker_poc.profile_materializer import (
     HermesProfileError,
     HermesProfileMaterializer,
     HermesProfilePathError,
 )
 from modules.agent.infra.execution.hermes_worker_poc.protocol import HermesExecutionEnvelope
-from modules.agent.infra.execution.hermes_worker_poc.runner import HermesProcessRunner
+from modules.agent.infra.execution.hermes_worker_poc.runner import HermesProcessRunner, HermesWorkerError
+from modules.agent.infra.execution.hermes_worker_poc import source_pin
 from modules.agent.application.system_instruction_assembler import assemble_system_instructions
 
 
@@ -65,6 +67,17 @@ def materialize(
         environment=environment,
         credential_handle="woobe-secret-handle-reference",
     )
+
+
+def _source_fixture(root: Path, *, run_agent_source: str) -> str:
+    root.mkdir()
+    (root / "run_agent.py").write_text(run_agent_source, encoding="utf-8")
+    (root / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
+    (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (root / "flake.lock").write_text("{}\n", encoding="utf-8")
+    (root / "pm").mkdir()
+    (root / "pm" / "lock.json").write_text("{}\n", encoding="utf-8")
+    return source_pin.fingerprint_hermes_source(root)
 
 
 def test_profile_assets_are_deterministic_immutable_and_scope_roots_are_separate(tmp_path: Path) -> None:
@@ -177,6 +190,20 @@ def test_profile_materializer_rejects_secret_fields_and_symlinked_roots(tmp_path
     assert list(outside.iterdir()) == []
 
 
+def test_profile_materializer_rejects_unregistered_engine_revision(tmp_path: Path) -> None:
+    materializer = HermesProfileMaterializer(tmp_path / "profiles")
+
+    with pytest.raises(HermesProfileError, match="registered"):
+        materializer.materialize(
+            snapshot(),
+            release_id="release-arbitrary-engine",
+            scope_id="scope-arbitrary-engine",
+            environment="staging",
+            credential_handle="synthetic-handle",
+            engine_revision="f" * 40,
+        )
+
+
 def test_profile_verification_rejects_symlinked_scope_parent_and_permissive_state_root(tmp_path: Path) -> None:
     materializer = HermesProfileMaterializer(tmp_path / "profiles")
     profile = materialize(materializer, snapshot(), scope_id="verify-scope")
@@ -193,6 +220,85 @@ def test_profile_verification_rejects_symlinked_scope_parent_and_permissive_stat
 
     with pytest.raises(HermesProfilePathError):
         profile.verify()
+
+
+@pytest.mark.asyncio
+async def test_runner_rejects_wrong_source_for_valid_materialized_pin_before_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hermes_source = tmp_path / "wrong-hermes-source"
+    _source_fixture(hermes_source, run_agent_source="# wrong source at materialization time")
+    materializer = HermesProfileMaterializer(tmp_path / "profiles")
+    profile = materialize(materializer, snapshot(), scope_id="wrong-source-scope")
+    runner = HermesProcessRunner(
+        python_executable=sys.executable,
+        hermes_source=hermes_source,
+        isolation_parent=tmp_path,
+    )
+
+    async def unexpected_spawn(*args: object, **kwargs: object) -> None:
+        pytest.fail("worker spawn occurred before Hermes source pin verification")
+
+    monkeypatch.setattr("modules.agent.infra.execution.hermes_worker_poc.runner.asyncio.create_subprocess_exec", unexpected_spawn)
+    envelope = HermesExecutionEnvelope(
+        request_id="wrong-source-run",
+        scope_id="wrong-source-scope",
+        provider="openai",
+        model="fake-model",
+        base_url="http://127.0.0.1:8765/v1",
+        prompt="synthetic profile probe",
+        deadline_seconds=5.0,
+    )
+
+    with pytest.raises(HermesWorkerError, match="source does not match"):
+        await runner.execute(envelope, provider_api_key="fake-only-api-key", profile=profile)
+
+
+@pytest.mark.asyncio
+async def test_runner_rejects_source_modified_after_registration_before_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    materializer = HermesProfileMaterializer(tmp_path / "profiles")
+    hermes_source = tmp_path / "pinned-hermes-source-fixture"
+    fixture_fingerprint = _source_fixture(hermes_source, run_agent_source="# registered fixture revision")
+    monkeypatch.setitem(
+        source_pin._REGISTERED_SOURCE_FINGERPRINTS,
+        HERMES_ENGINE_REVISION,
+        fixture_fingerprint,
+    )
+    profile = materializer.materialize(
+        snapshot(),
+        release_id="release-source-mismatch",
+        scope_id="source-mismatch-scope",
+        environment="staging",
+        credential_handle="synthetic-handle",
+        engine_revision=HERMES_ENGINE_REVISION,
+    )
+    (hermes_source / "run_agent.py").write_text("# modified after pin registration", encoding="utf-8")
+    runner = HermesProcessRunner(
+        python_executable=sys.executable,
+        hermes_source=hermes_source,
+        isolation_parent=tmp_path,
+    )
+
+    async def unexpected_spawn(*args: object, **kwargs: object) -> None:
+        pytest.fail("worker spawn occurred before Hermes source pin verification")
+
+    monkeypatch.setattr("modules.agent.infra.execution.hermes_worker_poc.runner.asyncio.create_subprocess_exec", unexpected_spawn)
+    envelope = HermesExecutionEnvelope(
+        request_id="source-mismatch-run",
+        scope_id="source-mismatch-scope",
+        provider="openai",
+        model="fake-model",
+        base_url="http://127.0.0.1:8765/v1",
+        prompt="synthetic profile probe",
+        deadline_seconds=5.0,
+    )
+
+    with pytest.raises(HermesWorkerError, match="source does not match"):
+        await runner.execute(envelope, provider_api_key="fake-only-api-key", profile=profile)
 
 
 def test_profile_materializer_is_atomic_under_concurrent_same_release_writes(tmp_path: Path) -> None:
@@ -216,6 +322,13 @@ def test_profile_materializer_is_atomic_under_concurrent_same_release_writes(tmp
 
 @pytest.mark.asyncio
 async def test_runner_uses_profile_state_and_explicit_child_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hermes_source = tmp_path / "hermes-source"
+    fixture_fingerprint = _source_fixture(hermes_source, run_agent_source="# synthetic pinned Hermes source")
+    monkeypatch.setitem(
+        source_pin._REGISTERED_SOURCE_FINGERPRINTS,
+        HERMES_ENGINE_REVISION,
+        fixture_fingerprint,
+    )
     materializer = HermesProfileMaterializer(tmp_path / "profiles")
     profile = materialize(materializer, snapshot(), scope_id="runtime-scope")
     worker = tmp_path / "probe_worker.py"
@@ -248,8 +361,6 @@ async def test_runner_uses_profile_state_and_explicit_child_environment(tmp_path
         ),
         encoding="utf-8",
     )
-    hermes_source = tmp_path / "hermes-source"
-    hermes_source.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "ambient-hermes-home"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "ambient-xdg"))
     monkeypatch.setenv("WHF_PROFILE_AMBIENT", "must-not-inherit")
