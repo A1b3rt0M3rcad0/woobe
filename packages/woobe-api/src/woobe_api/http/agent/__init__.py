@@ -3,6 +3,9 @@
 from woobe_api.http.agent.context_assembler_routes import (
     router as context_assembler_router,
 )
+from woobe_api.http.agent.capability_catalog_routes import (
+    router as capability_catalog_router,
+)
 from woobe_api.http.agent.credential_routes import router as credential_router
 from woobe_api.http.agent.execution_strategy_routes import (
     router as execution_strategy_router,
@@ -43,6 +46,7 @@ HTTP_ROUTERS = (
     asac_history_router,
     draft_router("/projects/{project_id}/agents/{resource_id}/asac", build_agent_asac_drafts, "Agent", build_agent_asac_candidates, build_agent_asac_evaluations, build_agent_asac_publications, build_agent_asac_deployments),
     skill_router,
+    capability_catalog_router,
     context_assembler_router,
     rag_strategy_router,
     knowledge_strategy_router,

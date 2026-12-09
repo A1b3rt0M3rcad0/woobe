@@ -150,6 +150,7 @@ from modules.agent.composition.public_api import (
     list_documents_composer,
     list_execution_strategies,
     list_knowledge_strategies,
+    build_capability_catalog,  # noqa: F401
     list_knowledge_versions_composer,
     list_messages_composer,
     list_model_configs_composer,
@@ -354,6 +355,7 @@ __all__ = [
     'list_documents_composer',
     'list_execution_strategies',
     'list_knowledge_strategies',
+    'build_capability_catalog',
     'list_knowledge_versions_composer',
     'list_messages_composer',
     'list_model_configs_composer',
