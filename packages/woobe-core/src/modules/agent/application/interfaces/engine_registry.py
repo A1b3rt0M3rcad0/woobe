@@ -180,13 +180,13 @@ class EngineRegistry:
         """Resolve an exact pin; historical snapshots with no engine fields are legacy."""
 
         if value is None:
-            return self.get(DEFAULT_ENGINE_ID)
+            return self.current_default()
         if not isinstance(value, Mapping):
             raise EngineRegistryError("Agent runtime_config must be an object")
 
         present = _ENGINE_CONFIG_KEYS.intersection(value)
         if not present:
-            return self.get(DEFAULT_ENGINE_ID)
+            return self.current_default()
         if present != _ENGINE_CONFIG_KEYS:
             missing = ", ".join(sorted(_ENGINE_CONFIG_KEYS - present))
             raise EngineRegistryError(

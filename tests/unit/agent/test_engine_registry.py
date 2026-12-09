@@ -155,6 +155,29 @@ def test_engine_registry_resolves_historic_release_by_full_snapshot_pin() -> Non
         registry.get(HERMES_ENGINE_ID)
 
 
+def test_unpinned_legacy_keeps_fixed_default_when_older_pin_is_registered() -> None:
+    registry = build_engine_registry()
+    legacy_default = registry.current_default()
+    historic = replace(
+        legacy_default,
+        version="0.9.0",
+        revision="historic-legacy-fixture",
+        is_default=False,
+    )
+    registry.register(historic)
+
+    pinned_historic = {
+        "engine_id": DEFAULT_ENGINE_ID,
+        "engine_version": "0.9.0",
+        "engine_revision": "historic-legacy-fixture",
+        "engine_config_schema_version": legacy_default.config_schema_version,
+        "engine_config": {},
+    }
+
+    assert registry.resolve_runtime_config({}) is legacy_default
+    assert registry.resolve_runtime_config(pinned_historic) is historic
+
+
 def test_old_runtime_config_resolves_legacy_without_backfilling_engine_fields() -> None:
     old_snapshot = {"execution_strategy": "standard", "temperature": 0.1}
 
