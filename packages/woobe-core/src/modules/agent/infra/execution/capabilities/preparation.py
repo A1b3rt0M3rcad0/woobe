@@ -88,7 +88,7 @@ class IncompatibleEngineModelError(ValueError):
     """The selected engine cannot use the Agent's normalized ModelSpec."""
 
 
-class EngineRuntimeUnavailableError(RuntimeError):
+class EngineRuntimeUnavailableError(NotImplementedError):
     """A valid pinned candidate has no executable Woobe adapter in this release."""
 
 

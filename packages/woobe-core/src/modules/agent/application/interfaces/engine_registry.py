@@ -12,6 +12,7 @@ from modules.agent.application.interfaces.model_compatibility import (
     ExecutionStrategySpec,
 )
 from modules.agent.domain.model_spec import ModelModalities, ModelOperations
+from shared.contracts.errors import ValidationError
 
 
 DEFAULT_ENGINE_ID = "legacy"
@@ -31,7 +32,7 @@ _ENGINE_CONFIG_KEYS = frozenset(
 )
 
 
-class EngineRegistryError(ValueError):
+class EngineRegistryError(ValidationError):
     """An engine selection cannot be resolved from its immutable snapshot."""
 
 
