@@ -179,7 +179,9 @@ def verify_source(source: Path) -> dict[str, object]:
 def verify_artifact(
     source: Path, artifact: Path, python_version: str
 ) -> dict[str, object]:
-    if python_version.split(".")[:3] != EXPECTED_PYTHON.split("."):
+    if python_version != EXPECTED_PYTHON and not python_version.startswith(
+        EXPECTED_PYTHON + "+"
+    ):
         raise VerificationError(
             f"built Hermes interpreter must be Python {EXPECTED_PYTHON}, got {python_version}"
         )

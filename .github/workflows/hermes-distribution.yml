@@ -58,21 +58,75 @@ jobs:
             experimental-features = nix-command flakes
             sandbox = true
 
+      - name: Resolve the pinned Hermes Python runtime
+        id: python
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/$EVIDENCE_DIR"
+          version_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-python-version.log"
+          if nix eval --raw .#packages.x86_64-linux.minimal.passthru.python.version > "$version_log" 2>&1; then
+            nix_version="$(cat "$version_log")"
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$version_log" | tail -c 1200)"
+            printf '::error title=Hermes Python evaluation failed::%s\n' "$detail"
+            cat "$version_log"
+            exit "$status"
+          fi
+          case "$nix_version" in
+            3.14.9|3.14.9+*) ;;
+            *) printf '::error title=Unexpected Hermes Python::expected 3.14.9, observed %s\n' "$nix_version"; exit 1 ;;
+          esac
+          printf 'python_version=%s\n' "$nix_version" >> "$GITHUB_OUTPUT"
+
       - name: Build the upstream minimal distribution with locked inputs
         id: build
         working-directory: .hermes-upstream
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/$EVIDENCE_DIR"
-          nix_version="$(nix eval --raw .#packages.x86_64-linux.minimal.passthru.python.version)"
-          test "$nix_version" = '3.14.9'
-          output_path="$(nix build --no-link --no-update-lock-file --no-write-lock-file --print-out-paths .#minimal)"
-          test -d "$output_path"
-          printf 'python_version=%s\n' "$nix_version" >> "$GITHUB_OUTPUT"
+          build_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-build.log"
+          if nix build --no-link --no-update-lock-file --no-write-lock-file --print-out-paths .#minimal > "$build_log" 2>&1; then
+            output_path="$(grep -E '^/nix/store/' "$build_log" | tail -n 1)"
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$build_log" | tail -c 1200)"
+            printf '::error title=Hermes Nix build failed::%s\n' "$detail"
+            cat "$build_log"
+            exit "$status"
+          fi
+          if [[ -z "$output_path" || ! -d "$output_path" ]]; then
+            detail="$(tr '\n' ' ' < "$build_log" | tail -c 1200)"
+            printf '::error title=Hermes Nix output missing::%s\n' "$detail"
+            exit 1
+          fi
           printf 'output_path=%s\n' "$output_path" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-output-path.txt"
-          nix path-info --recursive --json "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-closure.json"
-          nix hash path --type sha256 --base16 "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-output-nar-sha256.txt"
+
+      - name: Record the recursive runtime closure and NAR hashes
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          output_path='${{ steps.build.outputs.output_path }}'
+          closure_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-closure.log"
+          if nix path-info --recursive --json "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-closure.json" 2> "$closure_log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$closure_log" | tail -c 1200)"
+            printf '::error title=Nix closure query failed::%s\n' "$detail"
+            cat "$closure_log"
+            exit "$status"
+          fi
+          if nix hash path --type sha256 --base16 "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-output-nar-sha256.txt" 2> "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-hash.log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-hash.log" | tail -c 1200)"
+            printf '::error title=Nix output hash failed::%s\n' "$detail"
+            cat "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-hash.log"
+            exit "$status"
+          fi
 
       - name: Verify built payload and write distribution inventories
         run: |
