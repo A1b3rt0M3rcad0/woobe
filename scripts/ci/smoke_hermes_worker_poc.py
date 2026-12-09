@@ -46,6 +46,7 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
     observed_requests: list[dict[str, Any]] = []
     expected_model = "fake-model"
     completion_text = EXPECTED
+    completion_sequence: list[str] | None = None
     fail_chat_status: int | None = None
     fail_chat_message = "synthetic local provider failure"
     partial_stream_failure = False
@@ -159,6 +160,16 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        completion_text = self.completion_text
+        if self.completion_sequence:
+            chat_count = sum(
+                request_item["method"] == "POST"
+                and request_item["path"] == "/v1/chat/completions"
+                for request_item in self.observed_requests
+            )
+            completion_text = self.completion_sequence[
+                min(chat_count - 1, len(self.completion_sequence) - 1)
+            ]
         if request.get("stream"):
             chunks = [
                 {
@@ -166,7 +177,7 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
                     "object": "chat.completion.chunk",
                     "created": 1,
                     "model": self.expected_model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": self.completion_text}, "finish_reason": None}],
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": completion_text}, "finish_reason": None}],
                 },
                 {
                     "id": "chatcmpl-whf-poc",
@@ -187,7 +198,7 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
                     "object": "chat.completion",
                     "created": 1,
                     "model": self.expected_model,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": self.completion_text}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": completion_text}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 8, "completion_tokens": 7, "total_tokens": 15},
                 },
                 separators=(",", ":"),
@@ -462,6 +473,291 @@ async def _execute_provider_fallback_smoke(
     }
 
 
+async def _execute_structured_output_smoke(
+    hermes_source: Path,
+    hermes_python: Path,
+    endpoint: str,
+) -> dict[str, Any]:
+    """Run one invalid response and one bounded repair through the pinned worker."""
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "packages" / "woobe-core" / "src"))
+    from langchain_core.messages import AIMessage
+    from modules.agent.application.dtos.runtime_dtos import AskInput
+    from modules.agent.application.interfaces.engine_registry import (
+        ENGINE_CONFIG_SCHEMA_VERSION,
+        HERMES_ENGINE_ID,
+        HERMES_ENGINE_REVISION,
+        HERMES_ENGINE_VERSION,
+        canonicalize_engine_runtime_config,
+    )
+    from modules.agent.application.interfaces.execution_context import (
+        current_execution,
+        new_execution_context,
+    )
+    from modules.agent.application.use_cases.structured_output_contract import (
+        validate_output_against_contract,
+    )
+    from modules.agent.domain.model_spec import (
+        ModelInteractionSpec,
+        ModelModalities,
+        ModelOperations,
+        ModelSpec,
+        ModelTypes,
+        model_spec_hash,
+    )
+    from modules.agent.domain.events import AgentExecutionCompletedV1
+    from modules.agent.infra.execution.hermes_agent_loop_adapter import (
+        HermesAgentLoopAdapter,
+    )
+    from modules.agent.infra.execution.execution_instrumentation import aggregate_usage
+    from modules.agent.infra.execution.hermes_worker_poc.runner import (
+        HermesProcessRunner,
+    )
+    from modules.agent.infra.execution.runtime_streaming import (
+        RuntimeStreamChannel,
+        current_runtime_stream,
+    )
+    from modules.agent.infra.execution.structured_output_ask_use_case import (
+        StructuredOutputAskAgentUseCase,
+    )
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    response_format = {
+        "enabled": True,
+        "type": "json",
+        "strict": True,
+        "schema": schema,
+    }
+    model_spec = ModelSpec(
+        provider="openai_compatible",
+        model_id="structured-model",
+        display_name="Structured output smoke model",
+        model_type=ModelTypes.LANGUAGE,
+        operations=frozenset({ModelOperations.LANGUAGE_GENERATE}),
+        input_modalities=frozenset({ModelModalities.TEXT}),
+        output_modalities=frozenset({ModelModalities.TEXT}),
+        interaction=ModelInteractionSpec(mode="conversation", supports_conversation=True),
+    )
+    runtime_config = canonicalize_engine_runtime_config(
+        {
+            "engine_id": HERMES_ENGINE_ID,
+            "engine_version": HERMES_ENGINE_VERSION,
+            "engine_revision": HERMES_ENGINE_REVISION,
+            "engine_config_schema_version": ENGINE_CONFIG_SCHEMA_VERSION,
+            "engine_config": {},
+        }
+    )
+    agent = SimpleNamespace(
+        id=uuid4(),
+        project_id=uuid4(),
+        provider_credential_id=uuid4(),
+        provider="openai_compatible",
+        model=model_spec.model_id,
+        temperature=0.0,
+        max_output_tokens=512,
+        system_prompt="Be concise.",
+        behavior_spec=None,
+        name="Hermes structured output smoke",
+        description="Synthetic invalid-then-valid output contract",
+        settings={
+            "model_spec": model_spec.as_dict(),
+            "model_spec_hash": model_spec_hash(model_spec),
+            "runtime_config": runtime_config,
+            "response_format": response_format,
+        },
+    )
+    ask_use_case = StructuredOutputAskAgentUseCase.__new__(
+        StructuredOutputAskAgentUseCase
+    )
+    messages = ask_use_case._build_messages(
+        agent,
+        None,
+        [AIMessage(content="Earlier synthetic answer must not be replayed to repair.")],
+        "Return a structured answer.",
+        response_format,
+    )
+    tool_calls: list[Any] = []
+
+    def execute_tool(*args):
+        tool_calls.append(args)
+        raise AssertionError("structured output repair must not execute tools")
+
+    request = SimpleNamespace(
+        llm_factory=object(),
+        execute_single_tool=execute_tool,
+        clean_json_answer=ask_use_case._clean_json_answer,
+        agent=agent,
+        api_key="synthetic-structured-provider-key",
+        base_url=endpoint,
+        response_format=response_format,
+        json_enabled=True,
+        has_tools=False,
+        agent_tools=[],
+        tool_name_to_id={},
+        messages=messages,
+        context_assembler=None,
+        knowledge_retrieve=None,
+        knowledge_strategy=None,
+    )
+    runner = HermesProcessRunner(
+        python_executable=hermes_python,
+        hermes_source=hermes_source,
+    )
+
+    class _Outbox:
+        def __init__(self) -> None:
+            self.events: list[Any] = []
+
+        async def write(self, event: Any) -> None:
+            self.events.append(event)
+
+    class _Runs:
+        async def get_by_id(self, _run_id: Any) -> None:
+            return None
+
+    class _Transactions:
+        def __init__(self) -> None:
+            self.outbox: _Outbox | None = None
+
+        async def run(self, operation: Any) -> Any:
+            self.outbox = _Outbox()
+            repositories = SimpleNamespace(
+                messages=object(),
+                sessions=object(),
+                runs=_Runs(),
+            )
+            return await operation(repositories, self.outbox)
+
+    class _Finalizer(StructuredOutputAskAgentUseCase):
+        def __init__(self) -> None:
+            self._transactions = _Transactions()
+
+        async def _hot_terminal_pending(self, **_kwargs: Any) -> None:
+            return None
+
+        async def _hot_persisted(self, _status: str) -> None:
+            return None
+
+        async def _do_save_assistant_message(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(id=uuid4())
+
+    finalizer = _Finalizer()
+    session = SimpleNamespace(
+        id=uuid4(),
+        project_id=agent.project_id,
+        agent_id=agent.id,
+    )
+    input_dto = AskInput(
+        project_id=agent.project_id,
+        agent_id=agent.id,
+        session_id=session.id,
+        message="Return a structured answer.",
+        execution_context="draft",
+    )
+    execution_context = new_execution_context()
+    execution_context.run_id = uuid4()
+    execution_context.trace_id = uuid4()
+    execution_context.execution_context = "draft"
+    stream = RuntimeStreamChannel(run_id=execution_context.run_id)
+    stream.bind_execution(
+        trace_id=execution_context.trace_id,
+        session_id=session.id,
+        project_id=agent.project_id,
+        agent_id=agent.id,
+    )
+    stream_token = current_runtime_stream.set(stream)
+    execution_token = current_execution.set(execution_context)
+    with tempfile.TemporaryDirectory(prefix="whf237-structured-profiles-") as storage_root:
+        try:
+            execution = await HermesAgentLoopAdapter(
+                runner=runner,
+                profile_storage_root=storage_root,
+            ).execute(request)
+            execution_context.execution = execution
+            usage, usage_complete, cost_status = aggregate_usage(execution.llm_calls)
+            ask_output = await finalizer._finalize(
+                session=session,
+                agent=agent,
+                input_dto=input_dto,
+                trace_id=execution_context.trace_id,
+                answer=execution.result.content,
+                usage=usage,
+                response_model=model_spec.model_id,
+                response_provider="openai_compatible",
+                llm_latency_ms=sum(call.get("latency_ms", 0) for call in execution.llm_calls),
+                sources=[],
+                parsed_output=json.loads(
+                    ask_use_case._clean_json_answer(execution.result.content)
+                ),
+                output_parse_error=None,
+                tool_calls_recorded=[],
+                fallback_used=execution.fallback_used,
+                fallback_info_result=execution.fallback_info,
+                json_format_latency_ms=0,
+            )
+        finally:
+            current_execution.reset(execution_token)
+            current_runtime_stream.reset(stream_token)
+
+    parsed_output = json.loads(ask_use_case._clean_json_answer(execution.result.content))
+    errors = validate_output_against_contract(parsed_output, schema)
+    if errors:
+        raise SystemExit("structured smoke result did not satisfy the frozen OutputContract")
+    if stream.public_output != execution.result.content:
+        raise SystemExit("unvalidated structured output reached the public runtime stream")
+    if ask_output.status != "completed" or ask_output.parsed_output != parsed_output:
+        raise SystemExit("Woobe finalizer did not return the validated parsed OutputContract output")
+    outbox_events = finalizer._transactions.outbox.events
+    completed_events = [
+        event for event in outbox_events if isinstance(event, AgentExecutionCompletedV1)
+    ]
+    if len(completed_events) != 1:
+        raise SystemExit("Woobe finalizer did not persist one AgentExecutionCompletedV1 event")
+    terminal_event = next(
+        (
+            event
+            for event in completed_events[0].payload["execution_events"]
+            if event["event_type"] == "agent.execution.completed"
+        ),
+        None,
+    )
+    if (
+        completed_events[0].payload.get("parsed_output") != parsed_output
+        or terminal_event is None
+        or terminal_event.get("status") != "success"
+    ):
+        raise SystemExit("terminal execution event did not record validated output as completed")
+    return {
+        "answer": execution.result.content,
+        "parsed_output": parsed_output,
+        "streamed_public_output": stream.public_output,
+        "ask_output_status": ask_output.status,
+        "ask_output_parsed_output": ask_output.parsed_output,
+        "terminal_event_type": completed_events[0].event_type,
+        "terminal_execution_status": terminal_event["status"],
+        "tool_calls": len(tool_calls),
+        "calls": [
+            {
+                "call_index": call["call_index"],
+                "phase": call["phase"],
+                "status": call["status"],
+                "provider": call["provider"],
+                "model": call["model"],
+                "model_spec_hash": call["model_spec_hash"],
+                "engine_revision": call["engine_revision"],
+            }
+            for call in execution.llm_calls
+        ],
+    }
+
+
 async def _execute_single_worker_failure_smoke(
     hermes_source: Path,
     hermes_python: Path,
@@ -605,6 +901,85 @@ def main() -> int:
         "assistant.delta",
     ]:
         raise SystemExit(f"Hermes POC smoke emitted unexpected events: {summary['event_names']}")
+
+    structured_handler = type(
+        "StructuredOutputFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "structured-model",
+            "completion_sequence": ["not-json", '{"answer":"repaired"}'],
+            "observed_requests": [],
+        },
+    )
+    structured_server = ThreadingHTTPServer(("127.0.0.1", 0), structured_handler)
+    structured_server.daemon_threads = True
+    structured_thread = threading.Thread(
+        target=structured_server.serve_forever,
+        name="whf237-structured-output-fake-provider",
+        daemon=True,
+    )
+    structured_thread.start()
+    structured_host = f"127.0.0.1:{structured_server.server_port}"
+    try:
+        structured_summary = asyncio.run(
+            _execute_structured_output_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{structured_host}/v1",
+            )
+        )
+    finally:
+        structured_server.shutdown()
+        structured_server.server_close()
+        structured_thread.join(timeout=2)
+    structured_requests = structured_handler.observed_requests
+    structured_chat_requests = [
+        request_item
+        for request_item in structured_requests
+        if request_item["method"] == "POST"
+        and request_item["path"] == "/v1/chat/completions"
+    ]
+    if any(request_item["host"] != structured_host for request_item in structured_requests):
+        raise SystemExit("structured-output smoke observed traffic outside its loopback fake provider")
+    if len(structured_chat_requests) != 2:
+        raise SystemExit(
+            "structured repair must make exactly one original and one bounded repair request; "
+            f"observed {len(structured_chat_requests)} at {structured_host}"
+        )
+    if any(request_item["tools"] not in (None, []) for request_item in structured_chat_requests):
+        raise SystemExit("structured output repair exposed tools to Hermes")
+    if any(request_item["stream_options"] is not None for request_item in structured_chat_requests):
+        raise SystemExit("structured output repair sent unsupported stream_options")
+    first_messages = json.dumps(structured_chat_requests[0]["messages"], ensure_ascii=False)
+    repair_messages = json.dumps(structured_chat_requests[1]["messages"], ensure_ascii=False)
+    if "Return a structured answer." not in first_messages or "answer" not in first_messages:
+        raise SystemExit("the initial Hermes call did not receive the current user message and schema")
+    if (
+        "not-json" not in repair_messages
+        or "Return a structured answer." in repair_messages
+        or "Earlier synthetic answer must not be replayed" in repair_messages
+    ):
+        raise SystemExit("the repair did not contain only its candidate/schema without replaying history")
+    if structured_summary["answer"] != '{"answer":"repaired"}' or structured_summary["parsed_output"] != {"answer": "repaired"}:
+        raise SystemExit(f"Hermes structured output repair did not produce valid output: {structured_summary}")
+    if structured_summary["streamed_public_output"] != structured_summary["answer"]:
+        raise SystemExit("the public runtime stream exposed output other than the validated answer")
+    if (
+        structured_summary["ask_output_status"] != "completed"
+        or structured_summary["ask_output_parsed_output"] != structured_summary["parsed_output"]
+        or structured_summary["terminal_event_type"] != "agent.execution.completed.v1"
+        or structured_summary["terminal_execution_status"] != "success"
+    ):
+        raise SystemExit(f"Woobe did not finalize structured output as completed: {structured_summary}")
+    if structured_summary["tool_calls"] != 0:
+        raise SystemExit(f"structured repair executed a Woobe tool: {structured_summary}")
+    if [call["phase"] for call in structured_summary["calls"]] != [
+        "final_response_generation",
+        "structured_output_repair",
+    ] or [call["call_index"] for call in structured_summary["calls"]] != [1, 2]:
+        raise SystemExit(f"structured output calls were not individually metered: {structured_summary}")
+    if any(call["engine_revision"] != HERMES_PIN for call in structured_summary["calls"]):
+        raise SystemExit(f"structured output metering lost the Hermes pin: {structured_summary}")
 
     five_xx_handler = type(
         "FiveXXSingleWorkerFakeProviderHandler",
@@ -1194,6 +1569,11 @@ def main() -> int:
             "fallback_chat_attempts": len(connection_fallback_chat),
             "fallback_used": connection_fallback_summary["fallback_used"],
             "metered_call_indexes": [call["call_index"] for call in connection_fallback_summary["calls"]],
+        },
+        "structured_output_repair_smoke": {
+            "fake_host": structured_host,
+            "chat_completion_requests": len(structured_chat_requests),
+            "result": structured_summary,
         },
         "one_request_per_worker_smoke": {
             "five_xx_fake_host": five_xx_host,
