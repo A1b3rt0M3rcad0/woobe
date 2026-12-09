@@ -340,6 +340,7 @@ class AgentRunRecoveryRuntime(FrozenSnapshotStructuredOutputRuntime):
                 )
                 if fallback_credential is None:
                     raise ValidationError("Accepted fallback credential was not found")
+                self._require_fallback_credential_binding(agent, fallback_credential)
 
             tools, encrypted_tool_secrets = await prepare_tool_state(
                 repositories,
@@ -486,7 +487,15 @@ class AgentRunRecoveryRuntime(FrozenSnapshotStructuredOutputRuntime):
                         fallback_credential,
                         fallback_connection_settings(agent),
                     ),
+                    "credential_id": str(agent.fallback_credential_id),
+                    "provider": str(fallback_provider),
+                    "model": str(agent.fallback_model),
+                    "model_spec_hash": (agent.settings or {}).get("fallback_model_spec_hash"),
                 }
+                if not fallback_data["api_key"]:
+                    raise ValidationError(
+                        "Fallback provider credential resolved to an empty key"
+                    )
             tool_secrets = {
                 name: decrypt_secret(ciphertext, self._encryption_key)
                 for name, ciphertext in encrypted_tool_secrets.items()

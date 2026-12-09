@@ -362,6 +362,25 @@ class InstrumentedPrimaryExecutionMixin:
         knowledge_retrieve = retrieve_knowledge if rag_binding is not None else None
 
         try:
+            fallback_provider_binding_resolver = None
+            if (
+                getattr(agent, "fallback_provider", None)
+                and getattr(agent, "fallback_model", None)
+                and getattr(agent, "fallback_credential_id", None)
+            ):
+                resolver_method = getattr(
+                    host,
+                    "_resolve_fallback_provider_binding",
+                    None,
+                )
+                if callable(resolver_method):
+                    async def resolve_fallback_provider_binding():
+                        return await resolver_method(agent)
+
+                    fallback_provider_binding_resolver = (
+                        resolve_fallback_provider_binding
+                    )
+
             execution = await strategy.execute(
                 ExecutionStrategyRequest(
                     llm_factory=host._llm_factory,
@@ -379,6 +398,9 @@ class InstrumentedPrimaryExecutionMixin:
                     messages=messages,
                     knowledge_retrieve=knowledge_retrieve,
                     knowledge_strategy=knowledge_strategy,
+                    resolve_fallback_provider_binding=(
+                        fallback_provider_binding_resolver
+                    ),
                 )
             )
         except InstrumentedExecutionError as exc:

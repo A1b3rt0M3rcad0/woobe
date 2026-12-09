@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Coroutine, Generic, Protocol, TypeVar, runtime_checkable
 
 from modules.agent.application.interfaces.context_manager import ContextManager
 from modules.agent.application.interfaces.execution import InstrumentedExecution
 from modules.agent.application.interfaces.knowledge import KnowledgeStrategy
+from modules.agent.application.interfaces.provider_runtime_binding import (
+    ResolvedProviderBinding,
+)
 from modules.agent.application.interfaces.model_compatibility import (
     CompatibilityMode,
     ExecutionStrategySpec,
@@ -60,6 +63,12 @@ class ExecutionStrategyRequest:
     context_assembler: ContextManager | None = None
     knowledge_retrieve: Callable[[str], Awaitable[Any]] | None = None
     knowledge_strategy: KnowledgeStrategy | None = None
+    # Resolved only in the Woobe process and called only for an explicitly
+    # configured fallback. The callback and secret-bearing return type never
+    # cross the worker JSONL protocol.
+    resolve_fallback_provider_binding: (
+        Callable[[], Awaitable[ResolvedProviderBinding]] | None
+    ) = field(default=None, repr=False, compare=False)
 
     @property
     def context_manager(self) -> ContextManager | None:

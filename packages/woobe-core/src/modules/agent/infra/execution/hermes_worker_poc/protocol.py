@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_READABLE_SCHEMA_VERSIONS = frozenset({2, SCHEMA_VERSION})
 MAX_FRAME_BYTES = 64 * 1024
 MAX_PROMPT_CHARS = 16 * 1024
 MAX_OUTPUT_CHARS = 48 * 1024
@@ -25,7 +26,14 @@ MAX_DEADLINE_SECONDS = 300.0
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,95}$")
-_ERROR_CODES = frozenset({"provider_error", "worker_error", "tools_not_empty"})
+_ERROR_CODES = frozenset(
+    {
+        "provider_error",
+        "provider_retryable_error",
+        "worker_error",
+        "tools_not_empty",
+    }
+)
 _SENSITIVE_KEY_PARTS = frozenset(
     {"apikey", "token", "authorization", "callback", "credential", "password", "protectedcontext", "secret"}
 )
@@ -77,7 +85,9 @@ def _check_sensitive_keys(value: Any) -> None:
     if isinstance(value, Mapping):
         for key, child in value.items():
             normalized = re.sub(r"[^a-z]", "", str(key).lower())
-            if any(part in normalized for part in _SENSITIVE_KEY_PARTS):
+            if normalized != "maxoutputtokens" and any(
+                part in normalized for part in _SENSITIVE_KEY_PARTS
+            ):
                 raise HermesProtocolError("sensitive field is forbidden in protocol frames")
             _check_sensitive_keys(child)
     elif isinstance(value, list):
@@ -130,7 +140,13 @@ def _loopback_base_url(value: Any) -> str:
     return url.rstrip("/")
 
 
-def _validated_frame(raw: str | bytes | Mapping[str, Any], *, kind: str, fields: set[str]) -> dict[str, Any]:
+def _validated_frame(
+    raw: str | bytes | Mapping[str, Any],
+    *,
+    kind: str,
+    fields: set[str],
+    readable_versions: frozenset[int] = frozenset({SCHEMA_VERSION}),
+) -> dict[str, Any]:
     if isinstance(raw, (str, bytes)):
         value = _json_line(raw)
     elif isinstance(raw, Mapping):
@@ -139,7 +155,11 @@ def _validated_frame(raw: str | bytes | Mapping[str, Any], *, kind: str, fields:
         raise HermesProtocolError("frame must be an object")
     _exact_fields(value, fields)
     _check_sensitive_keys(value)
-    if value.get("kind") != kind or type(value.get("schema_version")) is not int or value["schema_version"] != SCHEMA_VERSION:
+    if (
+        value.get("kind") != kind
+        or type(value.get("schema_version")) is not int
+        or value["schema_version"] not in readable_versions
+    ):
         raise HermesProtocolError("unsupported protocol frame kind or schema version")
     return value
 
@@ -176,6 +196,8 @@ class HermesExecutionEnvelope:
     prompt: str
     deadline_seconds: float
     conversation_history: tuple[HermesConversationMessage, ...] = ()
+    temperature: float = 0.2
+    max_output_tokens: int = 1000
 
     def __post_init__(self) -> None:
         _identifier(self.request_id, "request_id")
@@ -208,6 +230,18 @@ class HermesExecutionEnvelope:
             raise HermesProtocolError("invalid deadline_seconds")
         if not math.isfinite(self.deadline_seconds) or not 0.05 <= self.deadline_seconds <= MAX_DEADLINE_SECONDS:
             raise HermesProtocolError("deadline_seconds outside supported bounds")
+        if (
+            isinstance(self.temperature, bool)
+            or not isinstance(self.temperature, (int, float))
+            or not math.isfinite(self.temperature)
+            or not 0 <= self.temperature <= 2
+        ):
+            raise HermesProtocolError("temperature outside supported bounds")
+        if (
+            type(self.max_output_tokens) is not int
+            or not 1 <= self.max_output_tokens <= 131072
+        ):
+            raise HermesProtocolError("max_output_tokens outside supported bounds")
 
     def to_mapping(self) -> dict[str, Any]:
         return {
@@ -223,6 +257,8 @@ class HermesExecutionEnvelope:
                 message.to_mapping() for message in self.conversation_history
             ],
             "deadline_seconds": float(self.deadline_seconds),
+            "temperature": float(self.temperature),
+            "max_output_tokens": self.max_output_tokens,
         }
 
     def to_json_line(self) -> str:
@@ -237,10 +273,19 @@ class HermesExecutionEnvelope:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> HermesExecutionEnvelope:
+        schema_version = raw.get("schema_version")
+        fields = {
+            "kind", "schema_version", "request_id", "scope_id", "provider",
+            "model", "base_url", "prompt", "conversation_history",
+            "deadline_seconds",
+        }
+        if schema_version == SCHEMA_VERSION:
+            fields.update({"temperature", "max_output_tokens"})
         value = _validated_frame(
             raw,
             kind="request",
-            fields={"kind", "schema_version", "request_id", "scope_id", "provider", "model", "base_url", "prompt", "conversation_history", "deadline_seconds"},
+            fields=fields,
+            readable_versions=_READABLE_SCHEMA_VERSIONS,
         )
         history = value["conversation_history"]
         if not isinstance(history, list):
@@ -259,6 +304,8 @@ class HermesExecutionEnvelope:
             prompt=value["prompt"],
             deadline_seconds=value["deadline_seconds"],
             conversation_history=tuple(messages),
+            temperature=value.get("temperature", 0.2),
+            max_output_tokens=value.get("max_output_tokens", 1000),
         )
 
 
@@ -300,6 +347,7 @@ class HermesExecutionEvent:
             raw,
             kind="event",
             fields={"kind", "schema_version", "request_id", "event_id", "source_sequence", "name", "data"},
+            readable_versions=_READABLE_SCHEMA_VERSIONS,
         )
         return cls(
             request_id=value["request_id"],
@@ -348,6 +396,7 @@ class HermesExecutionResult:
             raw,
             kind="result",
             fields={"kind", "schema_version", "request_id", "scope_id", "status", "output", "error_code"},
+            readable_versions=_READABLE_SCHEMA_VERSIONS,
         )
         return cls(
             request_id=value["request_id"],

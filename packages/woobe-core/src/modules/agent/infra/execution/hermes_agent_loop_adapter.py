@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
-from typing import Any, Protocol
+from typing import Any, Awaitable, Callable, NoReturn, Protocol, cast
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -36,9 +36,14 @@ from modules.agent.application.interfaces.model_compatibility import (
     ModelExecutionCompatibilityResolver,
     RuntimeCompatibilityRequest,
 )
+from modules.agent.application.interfaces.provider_runtime_binding import (
+    ResolvedProviderBinding,
+)
 from modules.agent.domain.model_spec import ModelModalities, ModelSpec, model_spec_hash
+from modules.agent.domain.provider_identity import canonical_provider_key
 from modules.agent.infra.execution.capabilities.preparation import (
     IncompatibleEngineModelError,
+    _fallback_model_spec,
     _primary_model_spec,
 )
 from modules.agent.infra.execution.hermes_worker_poc.profile_materializer import (
@@ -110,6 +115,78 @@ def _provider_name(value: object) -> str:
     return provider.strip().lower() if isinstance(provider, str) else ""
 
 
+def _transport_provider(provider: str) -> str:
+    canonical = canonical_provider_key(provider)
+    if canonical not in {"openai", "openai_compatible"}:
+        raise HermesAgentLoopUnsupportedError(
+            "Hermes Agent Loop supports only Woobe OpenAI-compatible providers"
+        )
+    # The pinned AIAgent public constructor consumes these supported Woobe
+    # families through its OpenAI wire client and the explicit base_url.
+    return "openai"
+
+
+def _model_options(agent: Any, model_spec: ModelSpec) -> tuple[float, int]:
+    temperature = getattr(agent, "temperature", None)
+    if temperature is None:
+        temperature = 0.2
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not 0 <= temperature <= 2
+    ):
+        raise HermesAgentLoopUnsupportedError(
+            "Agent temperature is outside the supported ModelSpec runtime range"
+        )
+    max_output_tokens = getattr(agent, "max_output_tokens", None)
+    if max_output_tokens is None:
+        max_output_tokens = 1000
+    if type(max_output_tokens) is not int or max_output_tokens <= 0:
+        raise HermesAgentLoopUnsupportedError(
+            "Agent max_output_tokens is invalid for the Hermes provider runtime"
+        )
+    declared_max_output = model_spec.limits.max_output_tokens
+    if declared_max_output is not None and max_output_tokens > declared_max_output:
+        raise HermesAgentLoopUnsupportedError(
+            "Agent max_output_tokens exceeds the frozen ModelSpec limit"
+        )
+    if max_output_tokens > 131072:
+        raise HermesAgentLoopUnsupportedError(
+            "Agent max_output_tokens exceeds the Hermes provider bridge limit"
+        )
+    return float(temperature), max_output_tokens
+
+
+def _validate_model_compatibility(
+    *,
+    provider: str,
+    model_name: str,
+    model_spec: ModelSpec,
+    engine: Any,
+) -> None:
+    if (
+        canonical_provider_key(model_spec.provider) != canonical_provider_key(provider)
+        or model_spec.model_id != model_name
+    ):
+        raise HermesAgentLoopUnsupportedError(
+            "frozen ModelSpec identity does not match the Agent provider/model binding"
+        )
+    report = ModelExecutionCompatibilityResolver().resolve(
+        RuntimeCompatibilityRequest(
+            model=model_spec,
+            execution=engine.compatibility,
+            required_input_modalities=frozenset({ModelModalities.TEXT}),
+            required_output_modalities=frozenset({ModelModalities.TEXT}),
+        )
+    )
+    if not report.compatible:
+        codes = ", ".join(issue.code for issue in report.errors)
+        raise IncompatibleEngineModelError(
+            "Selected Hermes engine is incompatible with Agent ModelSpec"
+            + (f": {codes}" if codes else "")
+        )
+
+
 def _message_text(message: object) -> str:
     content = getattr(message, "content", None)
     if not isinstance(content, str):
@@ -177,9 +254,11 @@ def _scope_identity(
 def _usage_record(
     *,
     call_id: str,
+    call_index: int = 1,
     provider: str,
     model_name: str,
     model_spec: ModelSpec,
+    engine: Any,
     started_at: str,
     ended_at: str,
     latency_ms: int,
@@ -188,7 +267,7 @@ def _usage_record(
 ) -> dict[str, Any]:
     return {
         "call_id": call_id,
-        "call_index": 1,
+        "call_index": call_index,
         "phase": "final_response_generation",
         "status": status,
         "error": error,
@@ -208,6 +287,10 @@ def _usage_record(
         "model_type": model_spec.model_type,
         "model_operations": sorted(model_spec.operations),
         "model_spec_hash": model_spec_hash(model_spec),
+        "engine_id": engine.engine_id,
+        "engine_version": engine.version,
+        "engine_revision": engine.revision,
+        "engine_config_schema_version": engine.config_schema_version,
         "context_snapshot": None,
     }
 
@@ -248,9 +331,12 @@ class HermesAgentLoopAdapter:
         str,
         str,
         str,
+        str,
         tuple[HermesConversationMessage, ...],
         str,
         str,
+        float,
+        int,
     ]:
         settings = request.agent.settings
         settings = settings if isinstance(settings, Mapping) else {}
@@ -262,30 +348,34 @@ class HermesAgentLoopAdapter:
         _reject_enabled_skill_bindings(runtime_config)
 
         provider = _provider_name(request.agent.provider)
+        # The pinned public AIAgent entry point uses the OpenAI wire client for
+        # both Woobe OpenAI and OpenAI-compatible endpoints. Keep Woobe's provider
+        # identity in frozen ModelSpec/usage; only the worker transport is "openai".
+        transport_provider = _transport_provider(provider)
         model_name = getattr(request.agent, "model", None)
-        if provider != "openai" or not isinstance(model_name, str) or not model_name.strip():
-            raise HermesProtocolError("Hermes Agent Loop supports only an OpenAI-compatible model")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise HermesProtocolError("Hermes Agent Loop requires a frozen model name")
         base_url = request.base_url
         if base_url is None:
             raise HermesProtocolError("Hermes Agent Loop requires an explicit loopback provider endpoint")
+        if not isinstance(request.api_key, str) or not request.api_key.strip():
+            raise HermesAgentLoopUnsupportedError(
+                "Hermes provider calls require a Woobe-resolved string credential"
+            )
         if request.json_enabled:
             raise HermesAgentLoopUnsupportedError("structured output is not supported by the Hermes Agent Loop yet")
 
-        model_spec = _primary_model_spec(request, provider=provider)
-        report = ModelExecutionCompatibilityResolver().resolve(
-            RuntimeCompatibilityRequest(
-                model=model_spec,
-                execution=engine.compatibility,
-                required_input_modalities=frozenset({ModelModalities.TEXT}),
-                required_output_modalities=frozenset({ModelModalities.TEXT}),
-            )
+        try:
+            model_spec = _primary_model_spec(request, provider=provider)
+        except ValueError as exc:
+            raise HermesAgentLoopUnsupportedError(str(exc)) from exc
+        _validate_model_compatibility(
+            provider=provider,
+            model_name=model_name,
+            model_spec=model_spec,
+            engine=engine,
         )
-        if not report.compatible:
-            codes = ", ".join(issue.code for issue in report.errors)
-            raise IncompatibleEngineModelError(
-                "Selected Hermes engine is incompatible with Agent ModelSpec"
-                + (f": {codes}" if codes else "")
-            )
+        temperature, max_output_tokens = _model_options(request.agent, model_spec)
 
         context = current_execution.get()
         if (
@@ -317,6 +407,7 @@ class HermesAgentLoopAdapter:
             engine,
             model_spec,
             provider,
+            transport_provider,
             model_name,
             prompt,
             request_id,
@@ -324,6 +415,8 @@ class HermesAgentLoopAdapter:
             history,
             release_id,
             base_url,
+            float(temperature),
+            max_output_tokens,
         )
 
     async def execute(self, request: ExecutionStrategyRequest) -> InstrumentedExecution:
@@ -331,6 +424,7 @@ class HermesAgentLoopAdapter:
             engine,
             model_spec,
             provider,
+            transport_provider,
             model_name,
             prompt,
             request_id,
@@ -338,6 +432,8 @@ class HermesAgentLoopAdapter:
             history,
             release_id,
             base_url,
+            temperature,
+            max_output_tokens,
         ) = self._resolve_bindings(request)
         agent = request.agent
         project_id = getattr(agent, "project_id", None)
@@ -345,153 +441,305 @@ class HermesAgentLoopAdapter:
         credential_handle = getattr(agent, "provider_credential_id", None)
         if project_id is None or agent_id is None or credential_handle is None:
             raise HermesProtocolError("Hermes Agent Loop requires Project, Agent and credential references")
+        calls: list[dict[str, Any]] = []
+        timeline: list[dict[str, Any]] = []
 
-        envelope = HermesExecutionEnvelope(
-            request_id=request_id,
-            scope_id=scope_id,
-            provider=provider,
-            model=model_name,
-            base_url=base_url,
-            prompt=prompt,
-            deadline_seconds=self._deadline_seconds,
-            conversation_history=history,
-        )
-        model_snapshot = {
-            "project_id": project_id,
-            "agent_id": agent_id,
-            "provider": provider,
-            "model": model_name,
-            "base_url": base_url,
-            "name": getattr(agent, "name", ""),
-            "description": getattr(agent, "description", ""),
-            "behavior_spec": getattr(agent, "behavior_spec", None),
-            "system_prompt": getattr(agent, "system_prompt", "") or "",
-            "provider_credential_id": str(credential_handle),
-        }
-        started = time.monotonic()
-        started_at = datetime.now(UTC).isoformat()
-        call_id = str(uuid4())
-
-        async def on_event(event: HermesExecutionEvent) -> None:
-            if event.name == "worker.started":
-                return
-            if event.name != "assistant.delta":
-                raise HermesProtocolError("Hermes worker emitted an unsupported event")
-            content = event.data.get("text")
-            if not isinstance(content, str) or not content:
-                raise HermesProtocolError("Hermes worker emitted an invalid assistant delta")
-            await emit_runtime_event(
-                "token",
-                content=content,
-                visibility="assistant",
-                channel="final",
-                phase="response_generation",
-                provider=provider,
-                model=model_name,
+        def fail(code: str | None, *, provider_name: str, model: str) -> NoReturn:
+            raise InstrumentedExecutionError(
+                "Hermes provider execution failed",
+                llm_calls=calls,
+                timeline=timeline,
+                failure_context={
+                    "code": code or "HERMES_WORKER_FAILED",
+                    "provider": provider_name,
+                    "model": model,
+                },
             )
-            stream = current_runtime_stream.get()
-            if stream is not None:
-                stream.mark_first_token(provider=provider, model=model_name)
 
-        try:
-            with TemporaryDirectory(
-                prefix="woobe-hermes-profile-",
-                dir=self._profile_storage_root,
-            ) as profile_root:
-                profile = HermesProfileMaterializer(profile_root).materialize(
-                    model_snapshot,
-                    release_id=release_id,
-                    scope_id=scope_id,
-                    environment=self._environment,
-                    credential_handle=str(credential_handle),
-                    engine_revision=engine.revision,
+        async def run_attempt(
+            *,
+            attempt_provider: str,
+            attempt_model: str,
+            attempt_spec: ModelSpec,
+            attempt_base_url: str,
+            attempt_api_key: str,
+            attempt_credential_id: Any,
+            attempt_temperature: float,
+            attempt_max_output_tokens: int,
+        ) -> tuple[HermesExecutionResult | None, str | None, list[str]]:
+            index = len(calls) + 1
+            child_request_id = request_id if not calls else str(uuid4())
+            envelope = HermesExecutionEnvelope(
+                request_id=child_request_id,
+                scope_id=scope_id,
+                provider=_transport_provider(attempt_provider),
+                model=attempt_model,
+                base_url=attempt_base_url,
+                prompt=prompt,
+                deadline_seconds=self._deadline_seconds,
+                conversation_history=history,
+                temperature=attempt_temperature,
+                max_output_tokens=attempt_max_output_tokens,
+            )
+            model_snapshot = {
+                "project_id": project_id,
+                "agent_id": agent_id,
+                "provider": envelope.provider,
+                "model": attempt_model,
+                "base_url": attempt_base_url,
+                "name": getattr(agent, "name", ""),
+                "description": getattr(agent, "description", ""),
+                "behavior_spec": getattr(agent, "behavior_spec", None),
+                "system_prompt": getattr(agent, "system_prompt", "") or "",
+                "provider_credential_id": str(attempt_credential_id),
+            }
+            started = time.monotonic()
+            started_at = datetime.now(UTC).isoformat()
+            deltas: list[str] = []
+
+            async def on_event(event: HermesExecutionEvent) -> None:
+                if event.name == "worker.started":
+                    return
+                if event.name != "assistant.delta":
+                    raise HermesProtocolError("Hermes worker emitted an unsupported event")
+                content = event.data.get("text")
+                if not isinstance(content, str) or not content:
+                    raise HermesProtocolError("Hermes worker emitted an invalid assistant delta")
+                deltas.append(content)
+                await emit_runtime_event(
+                    "token",
+                    content=content,
+                    visibility="assistant",
+                    channel="final",
+                    phase="response_generation",
+                    provider=attempt_spec.provider,
+                    model=attempt_model,
                 )
-                result = await self._runner.execute(
-                    envelope,
-                    provider_api_key=request.api_key,
-                    on_event=on_event,
-                    profile=profile,
+                stream = current_runtime_stream.get()
+                if stream is not None:
+                    stream.mark_first_token(
+                        provider=attempt_spec.provider,
+                        model=attempt_model,
+                    )
+
+            result: HermesExecutionResult | None = None
+            error_code: str | None = None
+            try:
+                with TemporaryDirectory(
+                    prefix="woobe-hermes-profile-",
+                    dir=self._profile_storage_root,
+                ) as profile_root:
+                    profile = HermesProfileMaterializer(profile_root).materialize(
+                        model_snapshot,
+                        release_id=release_id,
+                        scope_id=scope_id,
+                        environment=self._environment,
+                        credential_handle=str(attempt_credential_id),
+                        engine_revision=engine.revision,
+                    )
+                    result = await self._runner.execute(
+                        envelope,
+                        provider_api_key=attempt_api_key,
+                        on_event=on_event,
+                        profile=profile,
+                    )
+                valid_identity = (
+                    result.request_id == envelope.request_id
+                    and result.scope_id == envelope.scope_id
                 )
-        except HermesWorkerCancelled as exc:
-            raise asyncio.CancelledError("Hermes worker was cancelled") from exc
-        except (
-            HermesWorkerTimeout,
-            HermesWorkerError,
-            HermesProtocolError,
-            HermesProfileError,
-        ) as exc:
+                if not valid_identity:
+                    error_code = "HERMES_WORKER_FAILED"
+                elif result.status == "completed" and result.output.strip():
+                    error_code = None
+                elif result.error_code in {
+                    "provider_error",
+                    "provider_retryable_error",
+                }:
+                    error_code = result.error_code
+                else:
+                    error_code = "HERMES_WORKER_FAILED"
+            except HermesWorkerCancelled as exc:
+                raise asyncio.CancelledError("Hermes worker was cancelled") from exc
+            except (
+                HermesWorkerTimeout,
+                HermesWorkerError,
+                HermesProtocolError,
+                HermesProfileError,
+            ) as exc:
+                error_code = (
+                    "HERMES_WORKER_TIMEOUT"
+                    if isinstance(exc, HermesWorkerTimeout)
+                    else "HERMES_WORKER_FAILED"
+                )
+
             ended_at = datetime.now(UTC).isoformat()
-            latency_ms = round((time.monotonic() - started) * 1000)
-            error_code = (
-                "HERMES_WORKER_TIMEOUT"
-                if isinstance(exc, HermesWorkerTimeout)
-                else "HERMES_WORKER_FAILED"
-            )
             call = _usage_record(
-                call_id=call_id,
-                provider=provider,
-                model_name=model_name,
-                model_spec=model_spec,
+                call_id=str(uuid4()),
+                call_index=index,
+                provider=attempt_spec.provider,
+                model_name=attempt_model,
+                model_spec=attempt_spec,
+                engine=engine,
                 started_at=started_at,
                 ended_at=ended_at,
-                latency_ms=latency_ms,
-                status="error",
+                latency_ms=round((time.monotonic() - started) * 1000),
+                status="success" if error_code is None else "error",
                 error=error_code,
             )
-            raise InstrumentedExecutionError(
-                "Hermes Agent Loop failed",
-                llm_calls=[call],
-                timeline=[{"kind": "llm", "occurred_at": ended_at, "payload": call}],
-                failure_context={"code": error_code, "provider": provider, "model": model_name},
-            ) from exc
+            calls.append(call)
+            timeline.append({"kind": "llm", "occurred_at": ended_at, "payload": call})
+            return result, error_code, deltas
 
-        if (
-            result.request_id != envelope.request_id
-            or result.scope_id != envelope.scope_id
-            or result.status != "completed"
-            or not result.output.strip()
-        ):
-            ended_at = datetime.now(UTC).isoformat()
-            latency_ms = round((time.monotonic() - started) * 1000)
-            code = result.error_code or "HERMES_EMPTY_OUTPUT"
-            call = _usage_record(
-                call_id=call_id,
-                provider=provider,
-                model_name=model_name,
-                model_spec=model_spec,
-                started_at=started_at,
-                ended_at=ended_at,
-                latency_ms=latency_ms,
-                status="error",
-                error=code,
-            )
-            raise InstrumentedExecutionError(
-                "Hermes Agent Loop did not produce a completed response",
-                llm_calls=[call],
-                timeline=[{"kind": "llm", "occurred_at": ended_at, "payload": call}],
-                failure_context={"code": "HERMES_WORKER_FAILED", "provider": provider, "model": model_name},
-            )
-
-        ended_at = datetime.now(UTC).isoformat()
-        latency_ms = round((time.monotonic() - started) * 1000)
-        call = _usage_record(
-            call_id=call_id,
-            provider=provider,
-            model_name=model_name,
-            model_spec=model_spec,
-            started_at=started_at,
-            ended_at=ended_at,
-            latency_ms=latency_ms,
-            status="success",
+        primary_credential_id = credential_handle
+        result, error_code, deltas = await run_attempt(
+            attempt_provider=provider,
+            attempt_model=model_name,
+            attempt_spec=model_spec,
+            attempt_base_url=base_url,
+            attempt_api_key=request.api_key,
+            attempt_credential_id=primary_credential_id,
+            attempt_temperature=temperature,
+            attempt_max_output_tokens=max_output_tokens,
         )
-        call["cost_reason"] = "Hermes bridge protocol does not expose provider usage yet"
+        if error_code == "provider_retryable_error" and deltas:
+            fail(
+                error_code,
+                provider_name=model_spec.provider,
+                model=model_name,
+            )
+
+        if error_code == "provider_retryable_error":
+            result, error_code, deltas = await run_attempt(
+                attempt_provider=provider,
+                attempt_model=model_name,
+                attempt_spec=model_spec,
+                attempt_base_url=base_url,
+                attempt_api_key=request.api_key,
+                attempt_credential_id=primary_credential_id,
+                attempt_temperature=temperature,
+                attempt_max_output_tokens=max_output_tokens,
+            )
+
+        if error_code is None and result is not None:
+            return InstrumentedExecution(
+                result=AIMessage(
+                    content=result.output,
+                    response_metadata={"finish_reason": "stop", "engine_id": HERMES_ENGINE_ID},
+                ),
+                llm_calls=calls,
+                timeline=timeline,
+            )
+
+        if error_code is not None and deltas:
+            fail(error_code, provider_name=model_spec.provider, model=model_name)
+
+        if error_code not in {"provider_error", "provider_retryable_error"}:
+            fail(
+                error_code or "HERMES_WORKER_FAILED",
+                provider_name=model_spec.provider,
+                model=model_name,
+            )
+
+        fallback_provider_value = getattr(agent, "fallback_provider", None)
+        fallback_model = getattr(agent, "fallback_model", None)
+        fallback_credential_id = getattr(agent, "fallback_credential_id", None)
+        has_fallback_config = any(
+            (fallback_provider_value, fallback_model, fallback_credential_id)
+        )
+        if not has_fallback_config:
+            fail(error_code, provider_name=model_spec.provider, model=model_name)
+        if not all((fallback_provider_value, fallback_model, fallback_credential_id)):
+            fail(
+                "HERMES_FALLBACK_BINDING_INVALID",
+                provider_name=model_spec.provider,
+                model=model_name,
+            )
+        fallback_resolver = getattr(
+            request,
+            "resolve_fallback_provider_binding",
+            None,
+        )
+        if not callable(fallback_resolver):
+            fail(
+                "HERMES_FALLBACK_BINDING_UNAVAILABLE",
+                provider_name=model_spec.provider,
+                model=model_name,
+            )
+        typed_fallback_resolver = cast(
+            Callable[[], Awaitable[ResolvedProviderBinding]],
+            fallback_resolver,
+        )
+        try:
+            fallback_binding = await typed_fallback_resolver()
+            if not isinstance(fallback_binding, ResolvedProviderBinding):
+                raise ValueError("fallback provider binding is invalid")
+            fallback_base_url = fallback_binding.base_url
+            if not isinstance(fallback_base_url, str) or not fallback_base_url.strip():
+                raise ValueError("fallback provider endpoint is unavailable")
+            if (
+                canonical_provider_key(fallback_binding.provider)
+                != canonical_provider_key(fallback_provider_value)
+                or fallback_binding.model != fallback_model
+                or fallback_binding.credential_id != fallback_credential_id
+            ):
+                raise ValueError("fallback provider binding differs from the frozen Agent")
+            fallback_provider = _provider_name(fallback_binding.provider)
+            _transport_provider(fallback_provider)
+            fallback_spec = _fallback_model_spec(
+                request,
+                provider=fallback_provider,
+                model_name=str(fallback_model),
+            )
+            _validate_model_compatibility(
+                provider=fallback_provider,
+                model_name=str(fallback_model),
+                model_spec=fallback_spec,
+                engine=engine,
+            )
+            fallback_temperature, fallback_max_tokens = _model_options(
+                agent,
+                fallback_spec,
+            )
+        except Exception:
+            fail(
+                "HERMES_FALLBACK_BINDING_DENIED",
+                provider_name=model_spec.provider,
+                model=model_name,
+            )
+
+        fallback_result, fallback_error, fallback_deltas = await run_attempt(
+            attempt_provider=fallback_provider,
+            attempt_model=str(fallback_model),
+            attempt_spec=fallback_spec,
+            attempt_base_url=fallback_base_url,
+            attempt_api_key=fallback_binding.api_key,
+            attempt_credential_id=fallback_binding.credential_id,
+            attempt_temperature=fallback_temperature,
+            attempt_max_output_tokens=fallback_max_tokens,
+        )
+        if fallback_error is not None or fallback_result is None:
+            fail(
+                fallback_error or "HERMES_WORKER_FAILED",
+                provider_name=fallback_spec.provider,
+                model=str(fallback_model),
+            )
+
         return InstrumentedExecution(
             result=AIMessage(
-                content=result.output,
+                content=fallback_result.output,
                 response_metadata={"finish_reason": "stop", "engine_id": HERMES_ENGINE_ID},
             ),
-            llm_calls=[call],
-            timeline=[{"kind": "llm", "occurred_at": ended_at, "payload": call}],
+            llm_calls=calls,
+            timeline=timeline,
+            fallback_used=True,
+            fallback_info={
+                "primary_provider": model_spec.provider,
+                "primary_model": model_name,
+                "primary_error": error_code,
+                "fallback_provider": fallback_binding.provider,
+                "fallback_model": fallback_binding.model,
+                "fallback_credential_id": str(fallback_binding.credential_id),
+            },
         )
 
 

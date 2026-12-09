@@ -142,6 +142,11 @@ class TransactionBoundedStructuredOutputRuntime(StructuredOutputAskAgentUseCase)
                 fallback_credential = await repositories.provider_credentials.get_by_id(
                     agent.fallback_credential_id
                 )
+                if fallback_credential is None:
+                    from modules.agent.domain.errors import CredentialNotFoundError
+
+                    raise CredentialNotFoundError(agent.fallback_credential_id)
+                self._require_fallback_credential_binding(agent, fallback_credential)
             tools, encrypted_tool_secrets = await prepare_tool_state(
                 repositories,
                 agent=agent,
@@ -295,7 +300,17 @@ class TransactionBoundedStructuredOutputRuntime(StructuredOutputAskAgentUseCase)
                     fallback_credential,
                     fallback_connection_settings(agent),
                 ),
+                "credential_id": str(agent.fallback_credential_id),
+                "provider": str(fallback_provider),
+                "model": str(agent.fallback_model),
+                "model_spec_hash": (agent.settings or {}).get("fallback_model_spec_hash"),
             }
+            if not fallback_data["api_key"]:
+                from shared.contracts.errors import ValidationError
+
+                raise ValidationError(
+                    "Fallback provider credential resolved to an empty key"
+                )
         tool_secrets = {
             name: decrypt_secret(value, self._encryption_key)
             for name, value in encrypted_tool_secrets.items()

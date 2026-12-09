@@ -117,6 +117,7 @@ def test_profile_assets_are_deterministic_immutable_and_scope_roots_are_separate
             "base_url": "http://127.0.0.1:8765/v1",
         },
         "toolsets": [],
+        "agent": {"api_max_retries": 1, "auto_recovery_cycles": 0},
     }
     assert stat.S_IMODE(release_a.asset_root.stat().st_mode) == 0o500
     assert stat.S_IMODE(release_a.asset_root.joinpath("SOUL.md").stat().st_mode) == 0o400

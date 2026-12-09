@@ -108,6 +108,58 @@ def _load_profile_soul() -> str | None:
         os.close(fd)
 
 
+def _provider_error_code(value: Any) -> str:
+    """Classify only bounded transient status evidence; never expose error text."""
+    if isinstance(value, dict):
+        retry_reason = value.get("failure_reason")
+        if value.get("failure_retryable") is True and retry_reason in {
+            "rate_limit",
+            "upstream_rate_limit",
+            "overloaded",
+            "server_error",
+            "timeout",
+        }:
+            return "provider_retryable_error"
+        status = next(
+            (
+                value.get(key)
+                for key in ("status_code", "http_status", "status")
+                if type(value.get(key)) is int
+            ),
+            None,
+        )
+    else:
+        status = getattr(value, "status_code", None)
+        if type(status) is not int:
+            response = getattr(value, "response", None)
+            status = getattr(response, "status_code", None)
+    if type(status) is int and (status == 429 or 500 <= status <= 599):
+        return "provider_retryable_error"
+    if isinstance(value, (TimeoutError, ConnectionError)):
+        return "provider_retryable_error"
+    exception_type = type(value)
+    exception_module = getattr(exception_type, "__module__", "")
+    exception_name = getattr(exception_type, "__name__", "")
+    if exception_module.split(".", 1)[0] == "openai" and exception_name in {
+        "APIConnectionError",
+        "APITimeoutError",
+    }:
+        return "provider_retryable_error"
+    if exception_module == "httpx" and exception_name in {
+        "ConnectError",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "ReadError",
+        "ReadTimeout",
+        "RemoteProtocolError",
+        "TimeoutException",
+        "WriteError",
+        "WriteTimeout",
+    }:
+        return "provider_retryable_error"
+    return "provider_error"
+
+
 def main() -> int:
     try:
         request_bytes = sys.stdin.buffer.readline(MAX_FRAME_BYTES + 1)
@@ -142,6 +194,8 @@ def main() -> int:
                 api_key=os.environ["OPENAI_API_KEY"],
                 provider=envelope.provider,
                 model=envelope.model,
+                max_tokens=envelope.max_output_tokens,
+                request_overrides={"temperature": envelope.temperature},
                 max_iterations=1,
                 enabled_toolsets=[],
                 disabled_toolsets=[],
@@ -190,9 +244,9 @@ def main() -> int:
                         scope_id=envelope.scope_id,
                         status="failed",
                         output="",
-                        error_code="provider_error",
+                        error_code=_provider_error_code(turn),
                     )
-    except Exception:
+    except Exception as exc:
         # Provider messages and upstream exceptions can include secrets. The POC
         # emits only a bounded error code, never raw upstream text or traceback.
         result = HermesExecutionResult(
@@ -200,7 +254,7 @@ def main() -> int:
             scope_id=envelope.scope_id,
             status="failed",
             output="",
-            error_code="provider_error",
+            error_code=_provider_error_code(exc),
         )
     finally:
         if agent is not None:

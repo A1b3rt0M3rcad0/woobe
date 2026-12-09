@@ -11,10 +11,14 @@ from modules.agent.application.execution_strategy_config import (
     execution_strategy_from_runtime_config,
 )
 from modules.agent.application.interfaces.execution_context import current_execution
+from modules.agent.application.interfaces.execution_context import new_execution_context
+from modules.agent.domain.enums import CredentialStatus
+from modules.agent.domain.errors import CredentialNotFoundError
 from modules.agent.infra.execution.agent_run_recovery_runtime import (
     AgentRunRecoveryExecutor,
     AgentRunRecoveryRequest,
     AgentRunRecoveryRuntime,
+    _AcceptedRecoveryRun,
 )
 from shared.contracts.execution_state import ExecutionLease
 from shared.contracts.run_event_journal import RunCheckpoint, RunJournalState
@@ -104,6 +108,85 @@ def test_recovery_rehydrates_execution_strategy_from_accepted_snapshot() -> None
     assert runtime_config == {"execution_strategy": "standard"}
     assert execution_strategy_from_runtime_config(runtime_config) == "standard"
     assert recovered.model == "snapshot-model"
+
+
+@pytest.mark.asyncio
+async def test_recovery_denies_cross_project_fallback_before_tool_or_provider_work(
+    monkeypatch,
+):
+    project_id = uuid4()
+    agent_id = uuid4()
+    primary_id = uuid4()
+    fallback_id = uuid4()
+    run_id = uuid4()
+    trace_id = uuid4()
+    agent = SimpleNamespace(
+        id=agent_id,
+        project_id=project_id,
+        provider="openai",
+        model="primary-model",
+        provider_credential_id=primary_id,
+        fallback_provider="openai",
+        fallback_model="fallback-model",
+        fallback_credential_id=fallback_id,
+        settings={},
+    )
+    primary = SimpleNamespace(
+        id=primary_id,
+        project_id=project_id,
+        provider="openai",
+        status=CredentialStatus.active,
+    )
+    foreign_fallback = SimpleNamespace(
+        id=fallback_id,
+        project_id=uuid4(),
+        provider="openai",
+        status=CredentialStatus.active,
+    )
+    run = SimpleNamespace(id=run_id)
+
+    class _Transactions:
+        async def read(self, operation):
+            repositories = SimpleNamespace(
+                configuration=None,
+                runs=SimpleNamespace(get_by_id=lambda _run_id: _async_value(run)),
+                agents=SimpleNamespace(get_by_id=lambda _agent_id: _async_value(agent)),
+                provider_credentials=SimpleNamespace(
+                    get_by_id=lambda credential_id: _async_value(
+                        primary if credential_id == primary_id else foreign_fallback
+                    )
+                ),
+            )
+            return await operation(repositories, None)
+
+    async def _async_value(value):
+        return value
+
+    runtime = object.__new__(AgentRunRecoveryRuntime)
+    runtime._transactions = _Transactions()
+    runtime._require_recovery_tool_runtime = lambda: (None, None, None)
+    runtime._validate_run_identity = lambda *_args: None
+    runtime._apply_accepted_snapshot = lambda live, _accepted, _context: live
+    accepted = _AcceptedRecoveryRun(
+        run_id=run_id,
+        project_id=project_id,
+        agent_id=agent_id,
+        session_id=None,
+        input_message_id=None,
+        trace_id=trace_id,
+        agent_release_id=None,
+        environment="staging",
+        input_message="continue",
+        execution_snapshot={},
+    )
+    input_dto = SimpleNamespace(project_id=project_id)
+    execution_context = new_execution_context()
+    token = current_execution.set(execution_context)
+    try:
+        with pytest.raises(CredentialNotFoundError):
+            await runtime._prepare_recovery_material(accepted, input_dto)
+    finally:
+        current_execution.reset(token)
 
 
 @pytest.mark.asyncio

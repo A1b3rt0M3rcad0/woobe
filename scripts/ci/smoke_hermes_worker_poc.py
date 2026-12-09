@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
+import hashlib
 import json
 import sys
 import threading
@@ -41,15 +42,24 @@ SMOKE_BEHAVIOR = {
 class FakeProviderHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     observed_requests: list[dict[str, Any]] = []
+    expected_model = "fake-model"
+    completion_text = EXPECTED
+    fail_chat_status: int | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
         return
 
     def _record_request(self, *, model: Any = None, tools: Any = None, messages: Any = None) -> None:
+        authorization = self.headers.get("Authorization")
         self.observed_requests.append({
             "method": self.command,
             "path": self.path,
             "host": self.headers.get("Host"),
+            "authorization_sha256": (
+                hashlib.sha256(authorization.encode("utf-8")).hexdigest()
+                if authorization
+                else None
+            ),
             "model": model,
             "tools": tools,
             "messages": messages,
@@ -65,8 +75,20 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
         self._record_request(
             model=request.get("model"), tools=request.get("tools"), messages=request.get("messages")
         )
-        if self.path != "/v1/chat/completions" or request.get("model") != "fake-model":
+        if self.path != "/v1/chat/completions" or request.get("model") != self.expected_model:
             self.send_error(404)
+            return
+        if self.fail_chat_status is not None:
+            payload = json.dumps(
+                {"error": {"message": "synthetic local provider failure"}},
+                separators=(",", ":"),
+            ).encode()
+            self.send_response(self.fail_chat_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
             return
         if request.get("stream"):
             chunks = [
@@ -74,8 +96,8 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
                     "id": "chatcmpl-whf-poc",
                     "object": "chat.completion.chunk",
                     "created": 1,
-                    "model": "fake-model",
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": EXPECTED}, "finish_reason": None}],
+                    "model": self.expected_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": self.completion_text}, "finish_reason": None}],
                 },
                 {
                     "id": "chatcmpl-whf-poc",
@@ -95,8 +117,8 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
                     "id": "chatcmpl-whf-poc",
                     "object": "chat.completion",
                     "created": 1,
-                    "model": "fake-model",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": EXPECTED}, "finish_reason": "stop"}],
+                    "model": self.expected_model,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": self.completion_text}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 8, "completion_tokens": 7, "total_tokens": 15},
                 },
                 separators=(",", ":"),
@@ -226,6 +248,151 @@ async def _execute(hermes_source: Path, hermes_python: Path, endpoint: str) -> d
     }
 
 
+async def _execute_provider_fallback_smoke(
+    hermes_source: Path,
+    hermes_python: Path,
+    primary_endpoint: str,
+    fallback_endpoint: str,
+) -> dict[str, Any]:
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "packages" / "woobe-core" / "src"))
+    from langchain_core.messages import HumanMessage
+    from modules.agent.application.interfaces.engine_registry import (
+        HERMES_ENGINE_ID,
+        HERMES_ENGINE_REVISION,
+        HERMES_ENGINE_VERSION,
+        ENGINE_CONFIG_SCHEMA_VERSION,
+        canonicalize_engine_runtime_config,
+    )
+    from modules.agent.application.interfaces.provider_runtime_binding import (
+        ResolvedProviderBinding,
+    )
+    from modules.agent.domain.model_spec import (
+        ModelInteractionSpec,
+        ModelModalities,
+        ModelOperations,
+        ModelSpec,
+        ModelTypes,
+        model_spec_hash,
+    )
+    from modules.agent.infra.execution.hermes_agent_loop_adapter import (
+        HermesAgentLoopAdapter,
+    )
+    from modules.agent.infra.execution.hermes_worker_poc.runner import (
+        HermesProcessRunner,
+    )
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    def model_spec(provider: str, model_name: str) -> ModelSpec:
+        return ModelSpec(
+            provider=provider,
+            model_id=model_name,
+            display_name=model_name,
+            model_type=ModelTypes.LANGUAGE,
+            operations=frozenset({ModelOperations.LANGUAGE_GENERATE}),
+            input_modalities=frozenset({ModelModalities.TEXT}),
+            output_modalities=frozenset({ModelModalities.TEXT}),
+            interaction=ModelInteractionSpec(
+                mode="conversation",
+                supports_conversation=True,
+            ),
+        )
+
+    primary = model_spec("openai_compatible", "primary-model")
+    fallback = model_spec("openai_compatible", "fallback-model")
+    fallback_credential_id = uuid4()
+    runtime_config = canonicalize_engine_runtime_config(
+        {
+            "engine_id": HERMES_ENGINE_ID,
+            "engine_version": HERMES_ENGINE_VERSION,
+            "engine_revision": HERMES_ENGINE_REVISION,
+            "engine_config_schema_version": ENGINE_CONFIG_SCHEMA_VERSION,
+            "engine_config": {},
+        }
+    )
+    agent = SimpleNamespace(
+        id=uuid4(),
+        project_id=uuid4(),
+        name="Provider fallback smoke",
+        description="Loopback-only synthetic runtime acceptance",
+        behavior_spec=SMOKE_BEHAVIOR,
+        system_prompt="",
+        provider="openai_compatible",
+        model=primary.model_id,
+        provider_credential_id=uuid4(),
+        fallback_provider="custom",
+        fallback_model=fallback.model_id,
+        fallback_credential_id=fallback_credential_id,
+        temperature=0.2,
+        max_output_tokens=512,
+        settings={
+            "runtime_config": runtime_config,
+            "model_spec": primary.as_dict(),
+            "model_spec_hash": model_spec_hash(primary),
+            "fallback_model_spec": fallback.as_dict(),
+            "fallback_model_spec_hash": model_spec_hash(fallback),
+        },
+    )
+
+    async def resolve_fallback_binding():
+        return ResolvedProviderBinding(
+            provider="custom",
+            model=fallback.model_id,
+            base_url=fallback_endpoint,
+            credential_id=fallback_credential_id,
+            api_key="synthetic-fallback-provider-key",
+        )
+
+    request = SimpleNamespace(
+        agent=agent,
+        api_key="synthetic-primary-provider-key",
+        base_url=primary_endpoint,
+        messages=[HumanMessage(content="Return the synthetic provider fallback answer.")],
+        json_enabled=False,
+        has_tools=False,
+        agent_tools=[],
+        tool_name_to_id={},
+        knowledge_retrieve=None,
+        knowledge_strategy=None,
+        resolve_fallback_provider_binding=resolve_fallback_binding,
+    )
+    runner = HermesProcessRunner(
+        python_executable=hermes_python,
+        hermes_source=hermes_source,
+    )
+    with tempfile.TemporaryDirectory(prefix="whf231-provider-profiles-") as storage_root:
+        execution = await HermesAgentLoopAdapter(
+            runner=runner,
+            profile_storage_root=storage_root,
+        ).execute(request)
+
+    return {
+        "output": execution.result.content,
+        "fallback_used": execution.fallback_used,
+        "expected_model_spec_hashes": {
+            "primary": model_spec_hash(primary),
+            "fallback": model_spec_hash(fallback),
+        },
+        "calls": [
+            {
+                "provider": call["provider"],
+                "model": call["model"],
+                "call_index": call["call_index"],
+                "status": call["status"],
+                "model_spec_hash": call["model_spec_hash"],
+                "engine_id": call["engine_id"],
+                "engine_version": call["engine_version"],
+                "engine_revision": call["engine_revision"],
+                "engine_config_schema_version": call[
+                    "engine_config_schema_version"
+                ],
+            }
+            for call in execution.llm_calls
+        ],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hermes-source", required=True, type=Path)
@@ -290,6 +457,147 @@ def main() -> int:
         "assistant.delta",
     ]:
         raise SystemExit(f"Hermes POC smoke emitted unexpected events: {summary['event_names']}")
+
+    primary_handler = type(
+        "PrimaryRetryFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "primary-model",
+            "fail_chat_status": 429,
+            "observed_requests": [],
+        },
+    )
+    fallback_handler = type(
+        "ApprovedFallbackFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "fallback-model",
+            "completion_text": "Hermes approved fallback passed.",
+            "observed_requests": [],
+        },
+    )
+    primary_server = ThreadingHTTPServer(("127.0.0.1", 0), primary_handler)
+    fallback_server = ThreadingHTTPServer(("127.0.0.1", 0), fallback_handler)
+    primary_server.daemon_threads = True
+    fallback_server.daemon_threads = True
+    primary_thread = threading.Thread(
+        target=primary_server.serve_forever,
+        name="whf231-primary-fake-provider",
+        daemon=True,
+    )
+    fallback_thread = threading.Thread(
+        target=fallback_server.serve_forever,
+        name="whf231-fallback-fake-provider",
+        daemon=True,
+    )
+    primary_thread.start()
+    fallback_thread.start()
+    primary_port = primary_server.server_port
+    fallback_port = fallback_server.server_port
+    primary_endpoint = f"http://127.0.0.1:{primary_port}/v1"
+    fallback_endpoint = f"http://127.0.0.1:{fallback_port}/v1"
+    try:
+        fallback_summary = asyncio.run(
+            _execute_provider_fallback_smoke(
+                hermes_source,
+                hermes_python,
+                primary_endpoint,
+                fallback_endpoint,
+            )
+        )
+    finally:
+        primary_server.shutdown()
+        fallback_server.shutdown()
+        primary_server.server_close()
+        fallback_server.server_close()
+        primary_thread.join(timeout=2)
+        fallback_thread.join(timeout=2)
+
+    primary_requests = primary_handler.observed_requests
+    fallback_requests = fallback_handler.observed_requests
+    primary_chat = [
+        request
+        for request in primary_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    fallback_chat = [
+        request
+        for request in fallback_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    primary_host = f"127.0.0.1:{primary_port}"
+    fallback_host = f"127.0.0.1:{fallback_port}"
+    all_provider_requests = [*primary_requests, *fallback_requests]
+    if any(
+        request["host"] not in {primary_host, fallback_host}
+        for request in all_provider_requests
+    ):
+        raise SystemExit("provider fallback smoke observed traffic outside its two fake loopback endpoints")
+    if len(primary_chat) != 2 or len(fallback_chat) != 1:
+        raise SystemExit(
+            "Hermes internal retry leaked through its one-attempt config; expected exactly two primary adapter attempts and one fallback request; observed="
+            + json.dumps(
+                {
+                    "primary_chat_requests": len(primary_chat),
+                    "fallback_chat_requests": len(fallback_chat),
+                    "fallback_calls": fallback_summary.get("calls"),
+                    "hosts": [primary_host, fallback_host],
+                },
+                separators=(",", ":"),
+            )
+        )
+    key_hashes = {
+        key: hashlib.sha256(f"Bearer {key}".encode("utf-8")).hexdigest()
+        for key in (
+            "synthetic-primary-provider-key",
+            "synthetic-fallback-provider-key",
+        )
+    }
+    if any(
+        request["authorization_sha256"] != key_hashes["synthetic-primary-provider-key"]
+        for request in primary_chat
+    ) or any(
+        request["authorization_sha256"] != key_hashes["synthetic-fallback-provider-key"]
+        for request in fallback_chat
+    ):
+        raise SystemExit("provider fallback smoke did not bind each synthetic key to its frozen endpoint")
+    if (
+        fallback_summary["output"] != "Hermes approved fallback passed."
+        or fallback_summary["fallback_used"] is not True
+    ):
+        raise SystemExit(f"Hermes adapter fallback smoke failed: {fallback_summary}")
+    if [call["call_index"] for call in fallback_summary["calls"]] != [1, 2, 3]:
+        raise SystemExit(f"fallback attempts were not individually metered: {fallback_summary}")
+    if [call["status"] for call in fallback_summary["calls"]] != [
+        "error",
+        "error",
+        "success",
+    ]:
+        raise SystemExit(f"unexpected fallback attempt statuses: {fallback_summary}")
+    if [call["model"] for call in fallback_summary["calls"]] != [
+        "primary-model",
+        "primary-model",
+        "fallback-model",
+    ]:
+        raise SystemExit(f"provider/model usage attribution is incorrect: {fallback_summary}")
+    if [call["provider"] for call in fallback_summary["calls"]] != [
+        "openai_compatible",
+        "openai_compatible",
+        "openai_compatible",
+    ]:
+        raise SystemExit(f"Woobe provider attribution was replaced by Hermes transport: {fallback_summary}")
+    if [call["model_spec_hash"] for call in fallback_summary["calls"]] != [
+        fallback_summary["expected_model_spec_hashes"]["primary"],
+        fallback_summary["expected_model_spec_hashes"]["primary"],
+        fallback_summary["expected_model_spec_hashes"]["fallback"],
+    ]:
+        raise SystemExit(f"per-attempt ModelSpec hash attribution is incorrect: {fallback_summary}")
+    if any(
+        call["engine_revision"] != HERMES_PIN
+        or call["engine_id"] != "hermes"
+        for call in fallback_summary["calls"]
+    ):
+        raise SystemExit(f"engine revision was not metered per attempt: {fallback_summary}")
     summary.pop("error_codes")
     print(json.dumps({
         "hermes_commit": HERMES_PIN,
@@ -299,6 +607,13 @@ def main() -> int:
             {"method": request["method"], "path": request["path"], "host": request["host"]}
             for request in requests
         ],
+        "provider_retry_fallback_smoke": {
+            "primary_fake_host": primary_host,
+            "primary_chat_attempts": len(primary_chat),
+            "fallback_fake_host": fallback_host,
+            "fallback_chat_attempts": len(fallback_chat),
+            "fallback_result": fallback_summary,
+        },
         **summary,
     }, separators=(",", ":")))
     return 0

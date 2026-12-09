@@ -352,6 +352,10 @@ class HermesProfileMaterializer:
         config = {
             "model": {"default": model, "provider": provider, "base_url": base_url},
             "toolsets": [],
+            # Hermes' own transient retry loop would hide provider attempts from
+            # Woobe metering. One API attempt per worker lets the outer adapter
+            # enforce and record its bounded retry/fallback policy.
+            "agent": {"api_max_retries": 1, "auto_recovery_cycles": 0},
         }
         config_bytes = _canonical_json(config)
         soul_bytes = soul_text.encode("utf-8")

@@ -20,7 +20,8 @@ from modules.agent.application.interfaces.model_compatibility import (
 )
 from modules.agent.application.interfaces.knowledge import KnowledgeStrategy
 from modules.agent.application.interfaces.model_spec_compatibility import LegacyModelSpecResolver
-from modules.agent.domain.model_spec import ModelSpec
+from modules.agent.domain.model_spec import ModelSpec, model_spec_hash
+from modules.agent.domain.provider_identity import canonical_provider_key
 from modules.agent.infra.execution.execution_instrumentation import (
     resolve_effective_output_tokens,
 )
@@ -109,8 +110,15 @@ def _primary_model_spec(
 ) -> ModelSpec:
     settings = request.agent.settings or {}
     persisted = settings.get("model_spec")
-    if isinstance(persisted, dict):
-        return ModelSpec.from_dict(persisted)
+    if persisted is not None:
+        spec = validate_model_spec_snapshot(
+            settings,
+            prefix="",
+            provider=provider,
+            model_name=str(request.agent.model),
+        )
+        assert spec is not None
+        return spec
 
     compatibility_model = SimpleNamespace(
         id=getattr(request.agent, "provider_model_id", None),
@@ -137,8 +145,15 @@ def _fallback_model_spec(
 ) -> ModelSpec:
     settings = request.agent.settings or {}
     persisted = settings.get("fallback_model_spec")
-    if isinstance(persisted, dict):
-        return ModelSpec.from_dict(persisted)
+    if persisted is not None:
+        spec = validate_model_spec_snapshot(
+            settings,
+            prefix="fallback_",
+            provider=provider,
+            model_name=model_name,
+        )
+        assert spec is not None
+        return spec
 
     compatibility_model = SimpleNamespace(
         id=getattr(request.agent, "fallback_provider_model_id", None),
@@ -155,6 +170,33 @@ def _fallback_model_spec(
         compatibility_model,
         provider=provider,
     )
+
+
+def validate_model_spec_snapshot(
+    settings: dict[str, Any],
+    *,
+    prefix: str,
+    provider: str,
+    model_name: str,
+) -> ModelSpec | None:
+    """Resolve and validate a frozen provider/model spec before provider use."""
+    raw = settings.get(f"{prefix}model_spec")
+    if raw is None:
+        if settings.get(f"{prefix}model_spec_hash") is not None:
+            raise ValueError("Frozen ModelSpec hash has no snapshot")
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("Frozen ModelSpec snapshot is invalid")
+    spec = ModelSpec.from_dict(raw)
+    expected_hash = settings.get(f"{prefix}model_spec_hash")
+    if expected_hash is not None and expected_hash != model_spec_hash(spec):
+        raise ValueError("frozen ModelSpec hash does not match its snapshot")
+    if (
+        canonical_provider_key(spec.provider) != canonical_provider_key(provider)
+        or spec.model_id != model_name
+    ):
+        raise ValueError("frozen ModelSpec identity does not match provider/model binding")
+    return spec
 
 
 def _primary_pricing_snapshot(request: ExecutionStrategyRequest) -> dict[str, Any] | None:
@@ -441,9 +483,25 @@ def _prepare_fallback_model_factory(
             if execution_context is not None
             else None
         )
-        prepared_fallback = (
-            prepared_fallback if isinstance(prepared_fallback, dict) else {}
-        )
+        if not isinstance(prepared_fallback, dict):
+            raise ValueError("Fallback credential was not prepared by Woobe")
+        from modules.agent.domain.provider_identity import canonical_provider_key
+
+        if (
+            not prepared_fallback.get("api_key")
+            or str(prepared_fallback.get("credential_id"))
+            != str(fallback_credential_id)
+            or canonical_provider_key(str(prepared_fallback.get("provider") or ""))
+            != canonical_provider_key(fallback_provider)
+            or str(prepared_fallback.get("model")) != str(fallback_model_name)
+        ):
+            raise ValueError("Prepared fallback credential does not match frozen Agent binding")
+        expected_spec_hash = (agent.settings or {}).get("fallback_model_spec_hash")
+        if (
+            expected_spec_hash is not None
+            and prepared_fallback.get("model_spec_hash") != expected_spec_hash
+        ):
+            raise ValueError("Prepared fallback ModelSpec hash does not match execution snapshot")
         fallback_model = request.llm_factory.create_chat_model(
             provider=fallback_provider,
             model=fallback_model_name,

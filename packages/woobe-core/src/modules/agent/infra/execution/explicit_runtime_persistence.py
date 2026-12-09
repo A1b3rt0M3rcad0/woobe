@@ -5,7 +5,7 @@ from modules.agent.application.interfaces.model_connections import fallback_conn
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from modules.agent.application.dtos.runtime_dtos import AskInput, AskOutput, SourceInfo
@@ -320,6 +320,16 @@ class ExplicitRuntimePersistenceMixin:
                 fallback_credential = await repositories.provider_credentials.get_by_id(
                     agent.fallback_credential_id
                 )
+                if fallback_credential is None:
+                    from modules.agent.domain.errors import CredentialNotFoundError
+
+                    raise CredentialNotFoundError(agent.fallback_credential_id)
+                # This mixin is composed with AskAgentUseCase in both durable
+                # runtimes; Pyright cannot infer that composite MRO here.
+                cast(AskAgentUseCase, self)._require_fallback_credential_binding(
+                    agent,
+                    fallback_credential,
+                )
 
             tools, encrypted_tool_secrets = await prepare_tool_state(
                 repositories,
@@ -574,7 +584,17 @@ class ExplicitRuntimePersistenceMixin:
                         fallback_credential,
                         fallback_connection_settings(agent),
                     ),
+                    "credential_id": str(agent.fallback_credential_id),
+                    "provider": str(fallback_provider),
+                    "model": str(agent.fallback_model),
+                    "model_spec_hash": (agent.settings or {}).get("fallback_model_spec_hash"),
                 }
+                if not fallback_data["api_key"]:
+                    from shared.contracts.errors import ValidationError
+
+                    raise ValidationError(
+                        "Fallback provider credential resolved to an empty key"
+                    )
             tool_secrets = {
                 name: decrypt_secret(ciphertext, self._encryption_key)
                 for name, ciphertext in encrypted_tool_secrets.items()

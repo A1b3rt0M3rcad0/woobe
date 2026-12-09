@@ -25,6 +25,9 @@ from modules.agent.application.interfaces.execution import InstrumentedExecution
 from modules.agent.application.interfaces.execution_context import current_execution
 from modules.agent.application.interfaces.llm_factory import LLMFactory
 from modules.agent.application.interfaces.outbox import OutboxEventWriter
+from modules.agent.application.interfaces.provider_runtime_binding import (
+    ResolvedProviderBinding,
+)
 from modules.agent.application.interfaces.repositories import (
     MessageRepository,
     ProviderCredentialRepository,
@@ -901,15 +904,152 @@ class AskAgentUseCase:
             from shared.contracts.errors import ValidationError
 
             raise ValidationError("Agent has no provider credential configured")
-        return await self._load_credential_by_id(
+        credential = await self._load_credential_by_id(
             credential_repo,
             agent.provider_credential_id,
+        )
+        self._require_credential_binding(
+            credential,
+            project_id=agent.project_id,
+            provider=agent.provider,
+            credential_id=agent.provider_credential_id,
+        )
+        return credential
+
+    @staticmethod
+    def _require_credential_binding(
+        credential: ProviderCredential,
+        *,
+        project_id: UUID,
+        provider: str,
+        credential_id: UUID,
+    ) -> None:
+        # A reference by UUID does not grant cross-Project use. Check the live
+        # authority before resolving/decrypting any secret or starting a provider.
+        if credential.project_id != project_id:
+            raise CredentialNotFoundError(credential_id)
+
+        status = getattr(credential, "status", None)
+        status = getattr(status, "value", status)
+        if status != "active":
+            from shared.contracts.errors import ValidationError
+
+            raise ValidationError("Provider credential is not active")
+
+        from modules.agent.domain.provider_identity import providers_equivalent
+        from shared.contracts.errors import ValidationError
+
+        if not providers_equivalent(provider, credential.provider):
+            raise ValidationError("Provider credential does not match Agent provider")
+
+    def _require_fallback_credential_binding(
+        self,
+        agent: Agent,
+        credential: ProviderCredential,
+    ) -> None:
+        """Fail closed unless the explicit fallback matches its frozen Agent binding."""
+        from shared.contracts.errors import ValidationError
+
+        credential_id = getattr(agent, "fallback_credential_id", None)
+        fallback_model = getattr(agent, "fallback_model", None)
+        fallback_provider_value = getattr(agent, "fallback_provider", None)
+        if not credential_id or not fallback_model or not fallback_provider_value:
+            raise ValidationError("Fallback provider binding is incomplete")
+        fallback_provider = (
+            fallback_provider_value.value
+            if hasattr(fallback_provider_value, "value")
+            else str(fallback_provider_value)
+        )
+        self._require_credential_binding(
+            credential,
+            project_id=agent.project_id,
+            provider=fallback_provider,
+            credential_id=credential_id,
+        )
+        settings = agent.settings if isinstance(agent.settings, dict) else {}
+        if (
+            settings.get("fallback_model_spec_hash") is not None
+            and not isinstance(settings.get("fallback_model_spec"), dict)
+        ):
+            raise ValidationError("Fallback ModelSpec hash has no frozen snapshot")
+        try:
+            from modules.agent.infra.execution.capabilities.preparation import (
+                validate_model_spec_snapshot,
+            )
+
+            validate_model_spec_snapshot(
+                settings,
+                prefix="fallback_",
+                provider=fallback_provider,
+                model_name=str(fallback_model),
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    async def _resolve_fallback_provider_binding(
+        self,
+        agent: Agent,
+    ) -> ResolvedProviderBinding:
+        """Resolve an explicitly pinned fallback through the same Woobe authority.
+
+        This runs in the Woobe process immediately before the fallback attempt.
+        The resolved key is returned only to the adapter/runner call and is never
+        placed in Agent settings or protocol frames.
+        """
+        credential_id = getattr(agent, "fallback_credential_id", None)
+        fallback_model = getattr(agent, "fallback_model", None)
+        provider_value = getattr(agent, "fallback_provider", None)
+        if not credential_id or not fallback_model or not provider_value:
+            from shared.contracts.errors import ValidationError
+
+            raise ValidationError("Fallback provider binding is incomplete")
+        provider = (
+            provider_value.value
+            if hasattr(provider_value, "value")
+            else str(provider_value)
+        )
+
+        async def load_fallback(repositories, _outbox):
+            credential = await repositories.provider_credentials.get_by_id(
+                credential_id
+            )
+            if credential is None:
+                raise CredentialNotFoundError(credential_id)
+            return credential
+
+        credential = await self._transactions.run(load_fallback)
+        self._require_fallback_credential_binding(agent, credential)
+        base_url = self._resolve_base_url_for_provider(
+            provider,
+            credential,
+            fallback_connection_settings(agent),
+        )
+        api_key = await self._resolve_api_key(credential, base_url=base_url)
+        if not api_key:
+            from shared.contracts.errors import ValidationError
+
+            raise ValidationError("Fallback provider credential resolved to an empty key")
+        from modules.agent.infra.adapters.configuration_transport import (
+            BoundConfigurationCredential,
+        )
+        from shared.contracts.errors import ValidationError
+
+        if isinstance(api_key, BoundConfigurationCredential):
+            raise ValidationError(
+                "Hermes isolated provider calls do not support callback-backed credentials"
+            )
+        return ResolvedProviderBinding(
+            provider=provider,
+            model=str(fallback_model),
+            base_url=base_url,
+            credential_id=credential_id,
+            api_key=api_key,
         )
 
     def _decrypt_api_key(self, credential: ProviderCredential) -> str:
         try:
             return decrypt_secret(credential.encrypted_secret, self._encryption_key)
-        except Exception as exc:
+        except Exception:
             logger.error("Failed to decrypt credential %s", credential.id)
             from shared.contracts.errors import ValidationError
 
@@ -1248,18 +1388,25 @@ class AskAgentUseCase:
                     agent.fallback_credential_id
                 )
 
-            try:
-                credential = await self._transactions.run(load_fallback)
-                if credential:
-                    fallback_api_key = await self._resolve_api_key(credential, base_url=self._resolve_base_url_for_provider(
-                        fallback_provider_val, credential, fallback_connection_settings(agent)))
-                    fallback_base_url = self._resolve_base_url_for_provider(
-                        fallback_provider_val,
-                        credential,
-                        fallback_connection_settings(agent),
-                    )
-            except Exception as exc:
-                logger.warning("Failed to load fallback credential: %s", exc)
+            credential = await self._transactions.run(load_fallback)
+            if credential is None:
+                raise CredentialNotFoundError(agent.fallback_credential_id)
+            self._require_fallback_credential_binding(agent, credential)
+            fallback_api_key = await self._resolve_api_key(credential, base_url=self._resolve_base_url_for_provider(
+                fallback_provider_val, credential, fallback_connection_settings(agent)))
+            if not fallback_api_key:
+                from shared.contracts.errors import ValidationError
+
+                raise ValidationError("Fallback provider credential resolved to an empty key")
+            fallback_base_url = self._resolve_base_url_for_provider(
+                fallback_provider_val,
+                credential,
+                fallback_connection_settings(agent),
+            )
+        else:
+            from shared.contracts.errors import ValidationError
+
+            raise ValidationError("Fallback provider credential is not configured")
 
         fallback_chat_model = self._llm_factory.create_chat_model(
             provider=fallback_provider_val,

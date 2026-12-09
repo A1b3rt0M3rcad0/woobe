@@ -409,6 +409,10 @@ async def test_standard_strategy_decides_fallback_through_model_capability(centr
     context.prepared_fallback = {
         "api_key": credential,
         "base_url": None,
+        "credential_id": "fallback-credential",
+        "provider": "openai",
+        "model": "fallback-model",
+        "model_spec_hash": None,
     }
     token = current_execution.set(context)
     try:
