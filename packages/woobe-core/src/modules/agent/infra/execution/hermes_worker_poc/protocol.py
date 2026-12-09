@@ -14,10 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_FRAME_BYTES = 64 * 1024
 MAX_PROMPT_CHARS = 16 * 1024
 MAX_OUTPUT_CHARS = 48 * 1024
+MAX_HISTORY_MESSAGES = 64
+MAX_HISTORY_CHARS = 48 * 1024
 MAX_EVENT_DATA_BYTES = 8 * 1024
 MAX_DEADLINE_SECONDS = 300.0
 
@@ -143,6 +145,28 @@ def _validated_frame(raw: str | bytes | Mapping[str, Any], *, kind: str, fields:
 
 
 @dataclass(frozen=True, slots=True)
+class HermesConversationMessage:
+    """One previous public conversation message passed to the pinned loop."""
+
+    role: str
+    content: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.role, str) or self.role not in {"user", "assistant"}:
+            raise HermesProtocolError("conversation history role is unsupported")
+        _string(self.content, "conversation history content", max_chars=MAX_HISTORY_CHARS)
+
+    def to_mapping(self) -> dict[str, str]:
+        return {"role": self.role, "content": self.content}
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> HermesConversationMessage:
+        if set(raw) != {"role", "content"}:
+            raise HermesProtocolError("conversation history fields do not match schema")
+        return cls(role=raw["role"], content=raw["content"])
+
+
+@dataclass(frozen=True, slots=True)
 class HermesExecutionEnvelope:
     request_id: str
     scope_id: str
@@ -151,6 +175,7 @@ class HermesExecutionEnvelope:
     base_url: str
     prompt: str
     deadline_seconds: float
+    conversation_history: tuple[HermesConversationMessage, ...] = ()
 
     def __post_init__(self) -> None:
         _identifier(self.request_id, "request_id")
@@ -161,6 +186,24 @@ class HermesExecutionEnvelope:
             raise HermesProtocolError("invalid model")
         _loopback_base_url(self.base_url)
         _string(self.prompt, "prompt", max_chars=MAX_PROMPT_CHARS)
+        if not isinstance(self.conversation_history, (tuple, list)):
+            raise HermesProtocolError("conversation_history must be a bounded sequence")
+        if len(self.conversation_history) > MAX_HISTORY_MESSAGES:
+            raise HermesProtocolError("conversation_history exceeds message limit")
+        normalized_history: list[HermesConversationMessage] = []
+        history_chars = 0
+        for message in self.conversation_history:
+            if isinstance(message, HermesConversationMessage):
+                normalized = message
+            elif isinstance(message, Mapping):
+                normalized = HermesConversationMessage.from_mapping(message)
+            else:
+                raise HermesProtocolError("conversation_history contains an invalid message")
+            history_chars += len(normalized.content.encode("utf-8"))
+            if history_chars > MAX_HISTORY_CHARS:
+                raise HermesProtocolError("conversation_history exceeds byte limit")
+            normalized_history.append(normalized)
+        object.__setattr__(self, "conversation_history", tuple(normalized_history))
         if isinstance(self.deadline_seconds, bool) or not isinstance(self.deadline_seconds, (int, float)):
             raise HermesProtocolError("invalid deadline_seconds")
         if not math.isfinite(self.deadline_seconds) or not 0.05 <= self.deadline_seconds <= MAX_DEADLINE_SECONDS:
@@ -176,6 +219,9 @@ class HermesExecutionEnvelope:
             "model": self.model,
             "base_url": self.base_url.rstrip("/"),
             "prompt": self.prompt,
+            "conversation_history": [
+                message.to_mapping() for message in self.conversation_history
+            ],
             "deadline_seconds": float(self.deadline_seconds),
         }
 
@@ -194,8 +240,16 @@ class HermesExecutionEnvelope:
         value = _validated_frame(
             raw,
             kind="request",
-            fields={"kind", "schema_version", "request_id", "scope_id", "provider", "model", "base_url", "prompt", "deadline_seconds"},
+            fields={"kind", "schema_version", "request_id", "scope_id", "provider", "model", "base_url", "prompt", "conversation_history", "deadline_seconds"},
         )
+        history = value["conversation_history"]
+        if not isinstance(history, list):
+            raise HermesProtocolError("conversation_history must be a list")
+        messages: list[HermesConversationMessage] = []
+        for message in history:
+            if not isinstance(message, Mapping):
+                raise HermesProtocolError("conversation_history contains an invalid message")
+            messages.append(HermesConversationMessage.from_mapping(message))
         return cls(
             request_id=value["request_id"],
             scope_id=value["scope_id"],
@@ -204,6 +258,7 @@ class HermesExecutionEnvelope:
             base_url=value["base_url"],
             prompt=value["prompt"],
             deadline_seconds=value["deadline_seconds"],
+            conversation_history=tuple(messages),
         )
 
 
