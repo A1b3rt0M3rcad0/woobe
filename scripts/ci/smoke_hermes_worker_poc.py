@@ -18,6 +18,7 @@ import sys
 import socket
 import threading
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,10 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
     expected_model = "fake-model"
     completion_text = EXPECTED
     fail_chat_status: int | None = None
+    fail_chat_message = "synthetic local provider failure"
+    partial_stream_failure = False
+    partial_stream_text = "partial output before synthetic transport failure"
+    delay_chat_seconds = 0.0
     drop_chat_connection = False
     reject_stream_options = False
 
@@ -103,6 +108,36 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
                 pass
             self.connection.close()
             return
+        if self.delay_chat_seconds:
+            time.sleep(self.delay_chat_seconds)
+            return
+        if self.partial_stream_failure:
+            chunk = {
+                "id": "chatcmpl-whf-partial",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": self.expected_model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": self.partial_stream_text},
+                    "finish_reason": None,
+                }],
+            }
+            partial = b"data: " + json.dumps(chunk, separators=(",", ":")).encode() + b"\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(partial) + 256))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(partial)
+            self.wfile.flush()
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.connection.close()
+            return
         if self.reject_stream_options and "stream_options" in request:
             payload = b'{"error":{"message":"synthetic unsupported stream_options"}}'
             self.send_response(400)
@@ -114,7 +149,7 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
             return
         if self.fail_chat_status is not None:
             payload = json.dumps(
-                {"error": {"message": "synthetic local provider failure"}},
+                {"error": {"message": self.fail_chat_message}},
                 separators=(",", ":"),
             ).encode()
             self.send_response(self.fail_chat_status)
@@ -433,6 +468,7 @@ async def _execute_single_worker_failure_smoke(
     endpoint: str,
     *,
     model: str,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Exercise one real pinned worker against a failing local provider."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -441,7 +477,18 @@ async def _execute_single_worker_failure_smoke(
     from modules.agent.infra.execution.hermes_worker_poc.profile_materializer import HermesProfileMaterializer
     from modules.agent.infra.execution.hermes_worker_poc.runner import HermesProcessRunner
 
-    runner = HermesProcessRunner(python_executable=hermes_python, hermes_source=hermes_source)
+    if timeout_seconds is None:
+        runner = HermesProcessRunner(python_executable=hermes_python, hermes_source=hermes_source)
+    else:
+        class TimeoutSmokeRunner(HermesProcessRunner):
+            def _child_environment(self, **kwargs: Any) -> dict[str, str]:
+                env = super()._child_environment(**kwargs)
+                env["HERMES_API_TIMEOUT"] = str(timeout_seconds)
+                env["HERMES_STREAM_READ_TIMEOUT"] = str(timeout_seconds)
+                return env
+
+        runner = TimeoutSmokeRunner(python_executable=hermes_python, hermes_source=hermes_source)
+    observed_events: list[Any] = []
     with tempfile.TemporaryDirectory(prefix="whf231-single-worker-failure-") as storage_root:
         profile = HermesProfileMaterializer(storage_root).materialize(
             {
@@ -471,9 +518,19 @@ async def _execute_single_worker_failure_smoke(
                 deadline_seconds=30,
             ),
             provider_api_key="synthetic-single-worker-key",
+            on_event=observed_events.append,
             profile=profile,
         )
-    return {"status": result.status, "error_code": result.error_code}
+    return {
+        "status": result.status,
+        "error_code": result.error_code,
+        "event_names": [event.name for event in observed_events],
+        "delta_text": "".join(
+            event.data.get("text", "")
+            for event in observed_events
+            if event.name == "assistant.delta"
+        ),
+    }
 
 
 def main() -> int:
@@ -592,10 +649,255 @@ def main() -> int:
             "one worker must issue exactly one provider request for a pre-delta 5xx; "
             f"observed {len(five_xx_chat_requests)} at {five_xx_host}"
         )
-    if five_xx_summary != {"status": "failed", "error_code": "provider_retryable_error"}:
+    if (
+        five_xx_summary["status"] != "failed"
+        or five_xx_summary["error_code"] != "provider_retryable_error"
+    ):
         raise SystemExit(f"5xx did not preserve the typed retryable worker failure: {five_xx_summary}")
     if five_xx_chat_requests[0]["stream"] is not True:
         raise SystemExit("the 5xx patch unexpectedly disabled streaming")
+
+    billing_402_handler = type(
+        "Billing402SingleWorkerFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "billing-402-model",
+            "fail_chat_status": 402,
+            "fail_chat_message": "You requested up to 1000 tokens, but can only afford 800",
+            "observed_requests": [],
+        },
+    )
+    billing_402_server = ThreadingHTTPServer(("127.0.0.1", 0), billing_402_handler)
+    billing_402_server.daemon_threads = True
+    billing_402_thread = threading.Thread(
+        target=billing_402_server.serve_forever,
+        name="whf231-billing-402-fake-provider",
+        daemon=True,
+    )
+    billing_402_thread.start()
+    billing_402_host = f"127.0.0.1:{billing_402_server.server_port}"
+    try:
+        billing_402_summary = asyncio.run(
+            _execute_single_worker_failure_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{billing_402_host}/v1",
+                model="billing-402-model",
+            )
+        )
+    finally:
+        billing_402_server.shutdown()
+        billing_402_server.server_close()
+        billing_402_thread.join(timeout=2)
+    billing_402_chat_requests = [
+        request
+        for request in billing_402_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    if any(request["host"] != billing_402_host for request in billing_402_handler.observed_requests):
+        raise SystemExit("402 single-worker smoke observed traffic outside its loopback endpoint")
+    if len(billing_402_chat_requests) != 1:
+        raise SystemExit(
+            "one worker must issue exactly one provider request for a billing 402; "
+            f"observed {len(billing_402_chat_requests)} at {billing_402_host}"
+        )
+    if (
+        billing_402_summary["status"] != "failed"
+        or billing_402_summary["error_code"] != "provider_error"
+        or "assistant.delta" in billing_402_summary["event_names"]
+    ):
+        raise SystemExit(f"402 did not preserve the classified billing failure: {billing_402_summary}")
+    if billing_402_chat_requests[0]["stream"] is not True:
+        raise SystemExit("the 402 recovery patch unexpectedly disabled streaming")
+
+    overflow_handler = type(
+        "ContextOverflowSingleWorkerFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "overflow-model",
+            "fail_chat_status": 400,
+            "fail_chat_message": "maximum context length exceeded",
+            "observed_requests": [],
+        },
+    )
+    overflow_server = ThreadingHTTPServer(("127.0.0.1", 0), overflow_handler)
+    overflow_server.daemon_threads = True
+    overflow_thread = threading.Thread(
+        target=overflow_server.serve_forever,
+        name="whf231-overflow-fake-provider",
+        daemon=True,
+    )
+    overflow_thread.start()
+    overflow_host = f"127.0.0.1:{overflow_server.server_port}"
+    try:
+        overflow_summary = asyncio.run(
+            _execute_single_worker_failure_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{overflow_host}/v1",
+                model="overflow-model",
+            )
+        )
+    finally:
+        overflow_server.shutdown()
+        overflow_server.server_close()
+        overflow_thread.join(timeout=2)
+    overflow_chat_requests = [
+        request for request in overflow_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    if any(request["host"] != overflow_host for request in overflow_handler.observed_requests):
+        raise SystemExit("overflow single-worker smoke observed traffic outside its loopback endpoint")
+    if len(overflow_chat_requests) != 1 or overflow_summary["status"] != "failed":
+        raise SystemExit(
+            "one worker must issue exactly one request for context overflow; "
+            f"observed requests={len(overflow_chat_requests)}, result={overflow_summary}"
+        )
+    if overflow_summary["error_code"] != "provider_error":
+        raise SystemExit(f"context overflow classification was not terminal: {overflow_summary}")
+
+    rate_limit_handler = type(
+        "RateLimitSingleWorkerFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "rate-limit-model",
+            "fail_chat_status": 429,
+            "observed_requests": [],
+        },
+    )
+    rate_limit_server = ThreadingHTTPServer(("127.0.0.1", 0), rate_limit_handler)
+    rate_limit_server.daemon_threads = True
+    rate_limit_thread = threading.Thread(
+        target=rate_limit_server.serve_forever,
+        name="whf231-rate-limit-fake-provider",
+        daemon=True,
+    )
+    rate_limit_thread.start()
+    rate_limit_host = f"127.0.0.1:{rate_limit_server.server_port}"
+    try:
+        rate_limit_summary = asyncio.run(
+            _execute_single_worker_failure_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{rate_limit_host}/v1",
+                model="rate-limit-model",
+            )
+        )
+    finally:
+        rate_limit_server.shutdown()
+        rate_limit_server.server_close()
+        rate_limit_thread.join(timeout=2)
+    rate_limit_chat_requests = [
+        request for request in rate_limit_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    if any(request["host"] != rate_limit_host for request in rate_limit_handler.observed_requests):
+        raise SystemExit("rate-limit single-worker smoke observed traffic outside its loopback endpoint")
+    if (
+        len(rate_limit_chat_requests) != 1
+        or rate_limit_summary["status"] != "failed"
+        or rate_limit_summary["error_code"] != "provider_retryable_error"
+    ):
+        raise SystemExit(
+            "one worker must propagate a retryable 429 for Woobe to decide the next attempt; "
+            f"observed requests={len(rate_limit_chat_requests)}, result={rate_limit_summary}"
+        )
+
+    timeout_handler = type(
+        "TimeoutSingleWorkerFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "timeout-model",
+            "delay_chat_seconds": 2.0,
+            "observed_requests": [],
+        },
+    )
+    timeout_server = ThreadingHTTPServer(("127.0.0.1", 0), timeout_handler)
+    timeout_server.daemon_threads = True
+    timeout_thread = threading.Thread(
+        target=timeout_server.serve_forever,
+        name="whf231-timeout-fake-provider",
+        daemon=True,
+    )
+    timeout_thread.start()
+    timeout_host = f"127.0.0.1:{timeout_server.server_port}"
+    try:
+        timeout_summary = asyncio.run(
+            _execute_single_worker_failure_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{timeout_host}/v1",
+                model="timeout-model",
+                timeout_seconds=0.25,
+            )
+        )
+    finally:
+        timeout_server.shutdown()
+        timeout_server.server_close()
+        timeout_thread.join(timeout=2)
+    timeout_chat_requests = [
+        request for request in timeout_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    if any(request["host"] != timeout_host for request in timeout_handler.observed_requests):
+        raise SystemExit("timeout single-worker smoke observed traffic outside its loopback endpoint")
+    if (
+        len(timeout_chat_requests) != 1
+        or timeout_summary["status"] != "failed"
+        or timeout_summary["error_code"] != "provider_retryable_error"
+    ):
+        raise SystemExit(
+            "one worker must propagate a timeout for Woobe to decide the next attempt; "
+            f"observed requests={len(timeout_chat_requests)}, result={timeout_summary}"
+        )
+
+    partial_handler = type(
+        "PartialStreamFailureFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "partial-model",
+            "partial_stream_failure": True,
+            "observed_requests": [],
+        },
+    )
+    partial_server = ThreadingHTTPServer(("127.0.0.1", 0), partial_handler)
+    partial_server.daemon_threads = True
+    partial_thread = threading.Thread(
+        target=partial_server.serve_forever,
+        name="whf231-partial-fake-provider",
+        daemon=True,
+    )
+    partial_thread.start()
+    partial_host = f"127.0.0.1:{partial_server.server_port}"
+    try:
+        partial_summary = asyncio.run(
+            _execute_single_worker_failure_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{partial_host}/v1",
+                model="partial-model",
+            )
+        )
+    finally:
+        partial_server.shutdown()
+        partial_server.server_close()
+        partial_thread.join(timeout=2)
+    partial_chat_requests = [
+        request for request in partial_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    if any(request["host"] != partial_host for request in partial_handler.observed_requests):
+        raise SystemExit("partial-stream smoke observed traffic outside its loopback endpoint")
+    if (
+        len(partial_chat_requests) != 1
+        or partial_summary["status"] != "failed"
+        or "assistant.delta" not in partial_summary["event_names"]
+        or partial_summary["delta_text"] != partial_handler.partial_stream_text
+    ):
+        raise SystemExit(
+            "partial streaming failure must deliver prior deltas once and never reissue; "
+            f"observed requests={len(partial_chat_requests)}, result={partial_summary}"
+        )
 
     connection_drop_handler = type(
         "ConnectionDropSingleWorkerFakeProviderHandler",
@@ -640,7 +942,10 @@ def main() -> int:
             "one worker must issue exactly one provider request after a connection drop; "
             f"observed {len(connection_drop_chat_requests)} at {connection_drop_host}"
         )
-    if connection_drop_summary != {"status": "failed", "error_code": "provider_retryable_error"}:
+    if (
+        connection_drop_summary["status"] != "failed"
+        or connection_drop_summary["error_code"] != "provider_retryable_error"
+    ):
         raise SystemExit(f"connection drop did not preserve the typed retryable worker failure: {connection_drop_summary}")
     if connection_drop_chat_requests[0]["stream"] is not True:
         raise SystemExit("the connection-drop path unexpectedly disabled streaming")
@@ -897,6 +1202,21 @@ def main() -> int:
             "connection_drop_fake_host": connection_drop_host,
             "connection_drop_chat_requests": len(connection_drop_chat_requests),
             "connection_drop_result": connection_drop_summary,
+            "billing_402_fake_host": billing_402_host,
+            "billing_402_chat_requests": len(billing_402_chat_requests),
+            "billing_402_result": billing_402_summary,
+            "overflow_fake_host": overflow_host,
+            "overflow_chat_requests": len(overflow_chat_requests),
+            "overflow_result": overflow_summary,
+            "rate_limit_fake_host": rate_limit_host,
+            "rate_limit_chat_requests": len(rate_limit_chat_requests),
+            "rate_limit_result": rate_limit_summary,
+            "timeout_fake_host": timeout_host,
+            "timeout_chat_requests": len(timeout_chat_requests),
+            "timeout_result": timeout_summary,
+            "partial_stream_fake_host": partial_host,
+            "partial_stream_chat_requests": len(partial_chat_requests),
+            "partial_stream_result": partial_summary,
             "stream_options_rejected_if_present": True,
             "stream_options_sent": False,
         },
