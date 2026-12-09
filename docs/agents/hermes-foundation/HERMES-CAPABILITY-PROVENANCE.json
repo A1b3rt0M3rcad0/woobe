@@ -1,0 +1,102 @@
+{
+  "upstream_repository": "https://github.com/NousResearch/hermes-agent.git",
+  "source_revision": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
+  "spec_path": "specs/02-CAPABILITIES.md",
+  "capabilities": {
+    "skills": [
+      "tools/toolsets.py",
+      "tools/skills_tool.py",
+      "tools/skill_manager_tool.py"
+    ],
+    "skill_learning": [
+      "tools/skill_manager_tool.py",
+      "tools/skill_ledger.py",
+      "agent/curator.py"
+    ],
+    "memory": [
+      "tools/toolsets.py",
+      "tools/memory_tool.py",
+      "agent/memory_provider.py",
+      "agent/memory_manager.py"
+    ],
+    "session_search": [
+      "tools/toolsets.py",
+      "tools/session_search_tool.py"
+    ],
+    "context_compression": [
+      "tools/toolsets.py",
+      "agent/context_engine.py",
+      "agent/context_compressor.py"
+    ],
+    "web_search": [
+      "tools/toolsets.py",
+      "tools/web_tools.py"
+    ],
+    "browser": [
+      "tools/toolsets.py",
+      "tools/browser_use_cli.py",
+      "tools/browser_cdp_tool.py",
+      "tools/browser_dialog_tool.py",
+      "tools/browser_vault_tool.py"
+    ],
+    "terminal": [
+      "tools/toolsets.py",
+      "tools/terminal_tool.py",
+      "tools/process_manage_tool.py"
+    ],
+    "filesystem": [
+      "tools/toolsets.py",
+      "tools/file_tools.py"
+    ],
+    "code_execution": [
+      "tools/toolsets.py",
+      "tools/code_execution_tool.py",
+      "tools/code_kernel.py"
+    ],
+    "computer_use": [
+      "tools/toolsets.py",
+      "tools/computer_use_tool.py"
+    ],
+    "subagents": [
+      "tools/toolsets.py",
+      "tools/delegate_task_tool.py",
+      "agent/subagents/config.py",
+      "agent/subagents/worker_ledger.py"
+    ],
+    "agent_delegation": [
+      "agent/delegation_registry.py",
+      "agent/delegation_backends.py",
+      "tools/delegate_task_tool.py",
+      "agent/subagents/config.py"
+    ],
+    "kanban": [
+      "tools/toolsets.py",
+      "tools/kanban_tools.py",
+      "tools/kanban_tools_schemas.py",
+      "hermes_cli/kanban_db.py"
+    ],
+    "persistent_goals": [
+      "hermes_cli/goals.py",
+      "gateway/run_goals.py"
+    ],
+    "scheduling": [
+      "cron/jobs.py",
+      "cron/scheduler.py",
+      "tools/cronjob_tools.py"
+    ],
+    "plugins": [
+      "hermes_cli/plugins.py",
+      "hermes_cli/plugin_capabilities.py",
+      "tools/registry.py"
+    ],
+    "approvals": [
+      "approval/gate.py",
+      "tools/calls.py",
+      "tools/memory_tool.py"
+    ],
+    "trajectories": [
+      "agent/session_persistence.py",
+      "agent/trajectory.py"
+    ]
+  }
+}

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+from pathlib import Path
 
 import pytest
 
@@ -160,6 +162,26 @@ def test_catalog_covers_spec_ids_and_is_disabled_catalog_metadata() -> None:
         "tools/delegate_task_tool.py"
         in catalog.get("agent_delegation").provenance.source_paths
     )
+
+
+def test_provenance_matches_pinned_source_manifest() -> None:
+    repository_root = Path(__file__).resolve().parents[3]
+    manifest_path = (
+        repository_root
+        / "docs/agents/hermes-foundation/HERMES-CAPABILITY-PROVENANCE.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    catalog = build_capability_catalog()
+
+    assert manifest["source_revision"] == HERMES_PIN
+    assert manifest["spec_path"] == "specs/02-CAPABILITIES.md"
+    assert set(manifest["capabilities"]) == SPEC_CAPABILITY_IDS
+    for descriptor in catalog.list_descriptors():
+        assert descriptor.provenance.source_revision == manifest["source_revision"]
+        assert descriptor.provenance.source_paths == (
+            manifest["spec_path"],
+            *manifest["capabilities"][descriptor.id],
+        )
 
 
 def test_registry_unknowns_are_null_and_have_diagnostics() -> None:

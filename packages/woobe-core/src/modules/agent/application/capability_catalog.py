@@ -1116,7 +1116,11 @@ _CAPABILITY_METADATA: dict[str, _CapabilityAudit] = {
     "plugins": _CapabilityAudit(
         "extensions",
         "partial",
-        ("hermes_cli/plugins.py", "agent/plugin_capabilities.py", "tools/registry.py"),
+        (
+            "hermes_cli/plugins.py",
+            "hermes_cli/plugin_capabilities.py",
+            "tools/registry.py",
+        ),
         "Hermes discovers plugin manifests/hooks and permits plugin tool registration. Plugin tool names are dynamic; Woobe approved-pin, hook, and permission policy is not bound.",
         (),
         diagnostics=(

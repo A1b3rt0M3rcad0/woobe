@@ -16,6 +16,20 @@ identifies this audited source pin. `upstream_status` describes only whether
 that pin contains a corresponding feature; it never means that Woobe has
 implemented, enabled, or made a capability available at runtime.
 
+`HERMES-CAPABILITY-PROVENANCE.json` records each capability's upstream source
+paths at that revision. Tests assert the catalog matches the manifest. To
+verify the paths exist in a local Hermes checkout at the exact pin, run:
+
+```bash
+python scripts/validation/check_hermes_capability_provenance.py \
+  --checkout /tmp/hermes-pinned
+```
+
+The manifest regression test was exercised RED by temporarily substituting
+the incorrect `agent/plugin_capabilities.py` source path, then GREEN with the
+corrected `hermes_cli/plugin_capabilities.py` path. The pinned checkout check
+verified all 57 manifest path entries at the revision above.
+
 | Capability | Upstream status | Audited tools or lifecycle |
 | --- | --- | --- |
 | `skills` | partial | `skills_list`, `skill_view`, `skill_manage` |
@@ -34,7 +48,7 @@ implemented, enabled, or made a capability available at runtime.
 | `kanban` | partial | 15 `kanban_*` registry entries |
 | `persistent_goals` | supported | Session-keyed goal lifecycle |
 | `scheduling` | supported | Cron job/scheduler lifecycle |
-| `plugins` | partial | Dynamic manifest, hook, and tool registration |
+| `plugins` | partial | Dynamic manifest, hook, and tool registration (`hermes_cli/plugins.py`, `hermes_cli/plugin_capabilities.py`, `tools/registry.py`) |
 | `approvals` | partial | Action-specific approval gates |
 | `trajectories` | partial | Opt-in trajectory persistence lifecycle |
 
