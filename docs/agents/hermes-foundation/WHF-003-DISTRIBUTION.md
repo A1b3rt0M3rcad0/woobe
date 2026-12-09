@@ -29,18 +29,27 @@ The exact SHA-256 values at the pinned source commit are:
 The Nix-aware SBOM generator is `tiiuae/sbomnix` commit
 `ba477ebb5b819adb731168ee47d36ce4b43807d5`; its own `flake.lock` SHA-256 is
 `314d3aafe34797ce7dfbea28ca5f6a537f7917c15c9357182f55102891cdea95`. It
-generates SPDX, CycloneDX and CSV inventories from the locked `.#minimal`
-runtime closure and records Nixpkgs license metadata where available.
+generates SPDX, CycloneDX and CSV inventories from the final content-hashed
+distribution store path and its runtime closure. Missing license conclusions
+remain `NOASSERTION`; store-path targeting does not provide Nixpkgs metadata
+enrichment through a flake context.
 
 The build must use the upstream `minimal` output and must not bypass the
-upstream wheel/build guard. CI checks out the release tag, requires its exact
-commit, verifies all three lock digests and the upstream Python lock, and
-builds with lockfile writes disabled. It records the source and lock hashes,
-the complete recursive Nix closure with each store path's NAR hash, the output
-NAR hash, and SPDX SBOM evidence. The clean build uses the Nix sandbox and may
-fetch only the declared, lock-pinned inputs. The CLI smoke runs from the exact
-build output in a Docker `scratch` container with `--network none`, a read-only
-root filesystem, an empty temporary home, and no credentials.
+upstream wheel/build guard. The pinned upstream output omits the root MIT
+`LICENSE`, so CI makes a content-hashed distribution copy and places that
+file alongside the plugin-scoped LICENSE/NOTICE files from the same clean,
+pinned source. The plugin tree is materialized only in that copy so its
+notices are part of the distributed payload; plugin bytes are rechecked
+against the pin. This packaging overlay does not patch upstream source or
+change runtime code. CI checks out the release tag, requires its exact commit,
+verifies all three lock digests and the upstream Python lock, and builds with
+lockfile writes disabled. It records hashes and recursive closure inventories
+for both the upstream `.#minimal` output and the final distribution store
+path, plus SPDX/CycloneDX SBOM evidence for the final runtime closure. The
+clean build uses the Nix sandbox and may fetch only the declared, lock-pinned
+inputs. The CLI smoke runs from the final distribution store path in a Docker
+`scratch` container with `--network none`, a read-only root filesystem, an
+empty temporary home, and no credentials.
 
 ## Included plugins and licensing evidence
 
@@ -63,21 +72,23 @@ artifact evidence:
 - `plugins/security-guidance/NOTICE`
 
 The Nix-aware SPDX/CycloneDX SBOM and recursive Nix closure inventory are
-generated from the exact output. A companion dependency table preserves each
-discovered package's declared and concluded license values, including
-`NOASSERTION` where no conclusion is available. Those entries require review
-against original package texts before any further redistribution; SBOM
-generation alone is not legal certification. The plugin license mapping and
-all four applicable source license/notice files are verified against exact
-hashes and preserved inside the Nix output. No Hermes artifact is included in
-a Woobe Core/EE image or published as a Woobe product release by this ticket.
+generated from the final content-hashed distribution output. A companion
+dependency table preserves each discovered package's declared and concluded
+license values, including `NOASSERTION` where no conclusion is available.
+Those entries require review against original package texts before any
+further redistribution; SBOM generation alone is not legal certification.
+The plugin license mapping and all four applicable source license/notice
+files are verified against exact hashes and preserved inside the final Nix
+store path. No Hermes artifact is included in a Woobe Core/EE image or
+published as a Woobe product release by this ticket.
 
 ## Patch and update policy
 
-The upstream source is consumed without local patches. The patch ledger is
-therefore explicitly empty for this pin. Any future patch must identify the
-upstream file and commit, exact patch, rationale, affected tests, and removal
-condition; an undocumented fork or patch is not acceptable.
+The upstream source is consumed without local patches. The packaging overlay
+only materializes plugin files and adds unchanged license texts, so the source
+patch ledger remains empty for this pin. Any future source patch must identify
+the upstream file and commit, exact patch, rationale, affected tests, and
+removal condition; an undocumented fork or patch is not acceptable.
 
 To update Hermes, change the full source commit and tag together, review the
 upstream `flake.lock`, `uv.lock`, and `pm/lock.json`, regenerate the complete

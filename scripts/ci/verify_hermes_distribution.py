@@ -7,6 +7,8 @@ import argparse
 import csv
 import hashlib
 import json
+import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -71,6 +73,62 @@ def plugin_manifests(root: Path) -> list[Path]:
 
 def plugin_files(root: Path) -> list[Path]:
     return sorted(path for path in (root / "plugins").rglob("*") if path.is_file())
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def _make_directories_writable(root: Path) -> None:
+    directories = [root, *(path for path in root.rglob("*") if path.is_dir())]
+    for directory in directories:
+        if not directory.is_symlink():
+            directory.chmod(directory.stat().st_mode | stat.S_IWUSR)
+
+
+def prepare_distribution(source: Path, nix_output: Path, destination: Path) -> None:
+    """Copy the upstream Nix output and restore its pinned license texts."""
+    if destination.exists() or destination.is_symlink():
+        raise VerificationError(
+            f"distribution destination already exists: {destination}"
+        )
+    if not nix_output.is_dir():
+        raise VerificationError(f"upstream Nix output is missing: {nix_output}")
+
+    shutil.copytree(nix_output, destination, symlinks=True)
+    _make_directories_writable(destination)
+    share_root = destination / "share"
+    if share_root.is_symlink():
+        _remove_path(share_root)
+        shutil.copytree(nix_output / "share", share_root, symlinks=True)
+        _make_directories_writable(share_root)
+
+    hermes_root = share_root / "hermes-agent"
+    if hermes_root.is_symlink():
+        _remove_path(hermes_root)
+        shutil.copytree(nix_output / "share/hermes-agent", hermes_root, symlinks=True)
+        _make_directories_writable(hermes_root)
+
+    plugin_root = hermes_root / "plugins"
+    source_plugins = nix_output / "share/hermes-agent/plugins"
+    if not source_plugins.is_dir():
+        raise VerificationError(
+            f"upstream Nix output has no plugin tree: {source_plugins}"
+        )
+    _remove_path(plugin_root)
+    shutil.copytree(source_plugins, plugin_root, symlinks=False)
+    _make_directories_writable(hermes_root)
+
+    for relative in LEGAL_DIGESTS:
+        source_file = source / relative
+        destination_file = hermes_root / relative
+        destination_file.parent.mkdir(parents=True, exist_ok=True)
+        destination_file.unlink(missing_ok=True)
+        shutil.copyfile(source_file, destination_file)
+        destination_file.chmod(0o644)
 
 
 def legal_paths(root: Path) -> list[str]:
@@ -237,11 +295,32 @@ def main() -> int:
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--artifact", type=Path)
     parser.add_argument("--python-version")
+    parser.add_argument("--prepare-from", type=Path)
+    parser.add_argument("--prepare-to", type=Path)
     parser.add_argument("--source-only", action="store_true")
     parser.add_argument("--evidence-dir", type=Path, required=True)
     args = parser.parse_args()
 
+    operation = "verification"
     try:
+        if args.prepare_from is not None or args.prepare_to is not None:
+            if args.prepare_from is None or args.prepare_to is None:
+                parser.error(
+                    "--prepare-from and --prepare-to must be provided together"
+                )
+            if (
+                args.source_only
+                or args.artifact is not None
+                or args.python_version is not None
+            ):
+                parser.error(
+                    "distribution preparation cannot be combined with verification flags"
+                )
+            operation = "preparation"
+            verify_source(args.source)
+            prepare_distribution(args.source, args.prepare_from, args.prepare_to)
+            print(f"Prepared distribution overlay at {args.prepare_to}")
+            return 0
         if args.source_only:
             evidence = verify_source(args.source)
         else:
@@ -264,7 +343,7 @@ def main() -> int:
             writer.writeheader()
             writer.writerows(evidence["plugin_files"])
     except (OSError, KeyError, subprocess.CalledProcessError, VerificationError) as exc:
-        print(f"Hermes distribution verification failed: {exc}", file=sys.stderr)
+        print(f"Hermes distribution {operation} failed: {exc}", file=sys.stderr)
         return 1
 
     print(f"Verified Hermes {UPSTREAM_TAG} at {UPSTREAM_COMMIT}")

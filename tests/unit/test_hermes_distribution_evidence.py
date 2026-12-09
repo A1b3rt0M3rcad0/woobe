@@ -36,6 +36,52 @@ class HermesDistributionEvidenceTests(unittest.TestCase):
             ("MIT", "plugins/hermes-achievements/LICENSE"),
         )
 
+    def test_distribution_overlay_materializes_plugins_and_restores_notices(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            nix_output = root / "nix-output"
+            distribution = root / "distribution"
+            files = {
+                "LICENSE": b"root MIT\n",
+                "plugins/browser/plugin.yaml": b"name: browser\n",
+                "plugins/hermes-achievements/LICENSE": b"achievements MIT\n",
+                "plugins/hermes-achievements/README.md": b"achievement source\n",
+                "plugins/security-guidance/LICENSE": b"Apache-2.0\n",
+                "plugins/security-guidance/NOTICE": b"notice\n",
+                "plugins/security-guidance/plugin.yaml": b"name: security\n",
+            }
+            for relative, content in files.items():
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+
+            packaged_root = nix_output / "share/hermes-agent"
+            (nix_output / "bin").mkdir(parents=True)
+            (nix_output / "bin/hermes").write_text("#!/bin/sh\n", encoding="utf-8")
+            packaged_root.mkdir(parents=True)
+            (packaged_root / "plugins").symlink_to(
+                source / "plugins", target_is_directory=True
+            )
+
+            legal = {
+                path: digest(content)
+                for path, content in files.items()
+                if path == "LICENSE" or path.endswith(("/LICENSE", "/NOTICE"))
+            }
+            with patch.object(verifier, "LEGAL_DIGESTS", legal):
+                verifier.prepare_distribution(source, nix_output, distribution)
+
+            materialized_plugins = distribution / "share/hermes-agent/plugins"
+            self.assertTrue(materialized_plugins.is_dir())
+            self.assertFalse(materialized_plugins.is_symlink())
+            for relative, content in files.items():
+                packaged = distribution / "share/hermes-agent" / relative
+                self.assertEqual(packaged.read_bytes(), content)
+            self.assertTrue((packaged_root / "plugins").is_symlink())
+
     def test_digest_check_fails_when_a_pinned_file_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

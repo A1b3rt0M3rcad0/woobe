@@ -109,15 +109,15 @@ jobs:
             exit 1
           fi
           printf 'output_path=%s\n' "$output_path" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-output-path.txt"
+          printf '%s\n' "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-output-path.txt"
 
-      - name: Record the recursive runtime closure and NAR hashes
+      - name: Record the upstream minimal closure and NAR hashes
         working-directory: .hermes-upstream
         run: |
           set -euo pipefail
           output_path='${{ steps.build.outputs.output_path }}'
-          closure_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-closure.log"
-          if nix path-info --recursive --json "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-closure.json" 2> "$closure_log"; then
+          closure_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-closure.log"
+          if nix path-info --recursive --json "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-closure.json" 2> "$closure_log"; then
             :
           else
             status=$?
@@ -126,17 +126,18 @@ jobs:
             cat "$closure_log"
             exit "$status"
           fi
-          if nix hash path --type sha256 --base16 "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-output-nar-sha256.txt" 2> "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-hash.log"; then
+          if nix hash path --type sha256 --base16 "$output_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-output-nar-sha256.txt" 2> "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-hash.log"; then
             :
           else
             status=$?
-            detail="$(tr '\n' ' ' < "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-hash.log" | tail -c 1200)"
+            detail="$(tr '\n' ' ' < "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-hash.log" | tail -c 1200)"
             printf '::error title=Nix output hash failed::%s\n' "$detail"
-            cat "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-hash.log"
+            cat "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-minimal-hash.log"
             exit "$status"
           fi
 
-      - name: Verify built payload and write distribution inventories
+      - name: Assemble and verify the licensed Hermes distribution
+        id: distribution
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/$EVIDENCE_DIR"
@@ -145,12 +146,26 @@ jobs:
             printf '::error title=Hermes Python output missing::the Nix runtime version step produced no output\n'
             exit 1
           fi
+          bundle_root="$(mktemp -d "$RUNNER_TEMP/hermes-bundle.XXXXXX")"
+          trap 'rm -rf "$bundle_root"' EXIT
+          bundle="$bundle_root/hermes-distribution"
           payload_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/payload-verification.log"
-          if python scripts/ci/verify_hermes_distribution.py \
-            --source "$HERMES_SOURCE" \
-            --artifact '${{ steps.build.outputs.output_path }}' \
-            --python-version "$python_version" \
-            --evidence-dir "$EVIDENCE_DIR" > "$payload_log" 2>&1; then
+          if {
+            python scripts/ci/verify_hermes_distribution.py \
+              --source "$HERMES_SOURCE" \
+              --prepare-from '${{ steps.build.outputs.output_path }}' \
+              --prepare-to "$bundle" \
+              --evidence-dir "$EVIDENCE_DIR"
+            distribution_path="$(nix-store --add "$bundle")"
+            test -d "$distribution_path/share/hermes-agent"
+            python scripts/ci/verify_hermes_distribution.py \
+              --source "$HERMES_SOURCE" \
+              --artifact "$distribution_path" \
+              --python-version "$python_version" \
+              --evidence-dir "$EVIDENCE_DIR"
+            printf 'distribution_path=%s\n' "$distribution_path" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "$distribution_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-output-path.txt"
+          } > "$payload_log" 2>&1; then
             cat "$payload_log"
           else
             status=$?
@@ -160,12 +175,37 @@ jobs:
             exit "$status"
           fi
 
+      - name: Record the final distribution closure and NAR hash
+        working-directory: .hermes-upstream
+        run: |
+          set -euo pipefail
+          distribution_path='${{ steps.distribution.outputs.distribution_path }}'
+          closure_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-closure.log"
+          if nix path-info --recursive --json "$distribution_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-closure.json" 2> "$closure_log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$closure_log" | tail -c 1200)"
+            printf '::error title=Hermes distribution closure query failed::%s\n' "$detail"
+            cat "$closure_log"
+            exit "$status"
+          fi
+          if nix hash path --type sha256 --base16 "$distribution_path" > "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-nar-sha256.txt" 2> "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-hash.log"; then
+            :
+          else
+            status=$?
+            detail="$(tr '\n' ' ' < "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-hash.log" | tail -c 1200)"
+            printf '::error title=Hermes distribution NAR hash failed::%s\n' "$detail"
+            cat "$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-distribution-hash.log"
+            exit "$status"
+          fi
+
       - name: Generate SPDX SBOM for the realized Nix runtime closure
         working-directory: .hermes-upstream
         run: |
           set -euo pipefail
           nix run github:tiiuae/sbomnix/ba477ebb5b819adb731168ee47d36ce4b43807d5#sbomnix -- \
-            .#minimal \
+            '${{ steps.distribution.outputs.distribution_path }}' \
             --spdx "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.spdx.json" \
             --cdx "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.cdx.json" \
             --csv "$GITHUB_WORKSPACE/$EVIDENCE_DIR/hermes-nix-closure.csv"
@@ -237,7 +277,7 @@ jobs:
             --volume /nix/store:/nix/store:ro \
             --env HOME=/tmp \
             --env PYTHONDONTWRITEBYTECODE=1 \
-            --entrypoint '${{ steps.build.outputs.output_path }}/bin/hermes' \
+            --entrypoint '${{ steps.distribution.outputs.distribution_path }}/bin/hermes' \
             whf-hermes-smoke:local --help \
             > "$EVIDENCE_DIR/hermes-help.txt"
           test -s "$EVIDENCE_DIR/hermes-help.txt"
@@ -246,7 +286,7 @@ jobs:
             --volume /nix/store:/nix/store:ro \
             --env HOME=/tmp \
             --env PYTHONDONTWRITEBYTECODE=1 \
-            --entrypoint '${{ steps.build.outputs.output_path }}/bin/hermes' \
+            --entrypoint '${{ steps.distribution.outputs.distribution_path }}/bin/hermes' \
             whf-hermes-smoke:local --version \
             > "$EVIDENCE_DIR/hermes-version.txt"
           grep -F "Python: ${{ steps.python.outputs.python_version }}" "$EVIDENCE_DIR/hermes-version.txt"
