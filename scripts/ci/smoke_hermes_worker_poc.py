@@ -15,6 +15,7 @@ from collections import Counter
 import hashlib
 import json
 import sys
+import socket
 import threading
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,11 +46,21 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
     expected_model = "fake-model"
     completion_text = EXPECTED
     fail_chat_status: int | None = None
+    drop_chat_connection = False
+    reject_stream_options = False
 
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _record_request(self, *, model: Any = None, tools: Any = None, messages: Any = None) -> None:
+    def _record_request(
+        self,
+        *,
+        model: Any = None,
+        tools: Any = None,
+        messages: Any = None,
+        stream_options: Any = None,
+        stream: Any = None,
+    ) -> None:
         authorization = self.headers.get("Authorization")
         self.observed_requests.append({
             "method": self.command,
@@ -63,6 +74,8 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
             "model": model,
             "tools": tools,
             "messages": messages,
+            "stream_options": stream_options,
+            "stream": stream,
         })
 
     def do_GET(self) -> None:
@@ -73,10 +86,31 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(size))
         self._record_request(
-            model=request.get("model"), tools=request.get("tools"), messages=request.get("messages")
+            model=request.get("model"),
+            tools=request.get("tools"),
+            messages=request.get("messages"),
+            stream_options=request.get("stream_options"),
+            stream=request.get("stream"),
         )
         if self.path != "/v1/chat/completions" or request.get("model") != self.expected_model:
             self.send_error(404)
+            return
+        if self.drop_chat_connection:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.connection.close()
+            return
+        if self.reject_stream_options and "stream_options" in request:
+            payload = b'{"error":{"message":"synthetic unsupported stream_options"}}'
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
             return
         if self.fail_chat_status is not None:
             payload = json.dumps(
@@ -393,6 +427,55 @@ async def _execute_provider_fallback_smoke(
     }
 
 
+async def _execute_single_worker_failure_smoke(
+    hermes_source: Path,
+    hermes_python: Path,
+    endpoint: str,
+    *,
+    model: str,
+) -> dict[str, Any]:
+    """Exercise one real pinned worker against a failing local provider."""
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "packages" / "woobe-core" / "src"))
+    from modules.agent.infra.execution.hermes_worker_poc.protocol import HermesExecutionEnvelope
+    from modules.agent.infra.execution.hermes_worker_poc.profile_materializer import HermesProfileMaterializer
+    from modules.agent.infra.execution.hermes_worker_poc.runner import HermesProcessRunner
+
+    runner = HermesProcessRunner(python_executable=hermes_python, hermes_source=hermes_source)
+    with tempfile.TemporaryDirectory(prefix="whf231-single-worker-failure-") as storage_root:
+        profile = HermesProfileMaterializer(storage_root).materialize(
+            {
+                "project_id": "synthetic-project",
+                "agent_id": "synthetic-agent",
+                "provider": "openai",
+                "model": model,
+                "base_url": endpoint,
+                "name": "Single worker failure smoke",
+                "description": "Synthetic loopback provider failure",
+                "behavior_spec": SMOKE_BEHAVIOR,
+                "system_prompt": "",
+            },
+            release_id="synthetic-release",
+            scope_id="synthetic-single-worker-failure",
+            environment="staging",
+            credential_handle="synthetic-credential-reference",
+        )
+        result = await runner.execute(
+            HermesExecutionEnvelope(
+                request_id="whf231-single-worker-500",
+                scope_id="synthetic-single-worker-failure",
+                provider="openai",
+                model=model,
+                base_url=endpoint,
+                prompt="Return a synthetic response.",
+                deadline_seconds=30,
+            ),
+            provider_api_key="synthetic-single-worker-key",
+            profile=profile,
+        )
+    return {"status": result.status, "error_code": result.error_code}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hermes-source", required=True, type=Path)
@@ -405,6 +488,7 @@ def main() -> int:
     _verify_pin(hermes_source)
 
     FakeProviderHandler.observed_requests = []
+    FakeProviderHandler.reject_stream_options = True
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviderHandler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, name="whf004-fake-provider", daemon=True)
@@ -433,12 +517,19 @@ def main() -> int:
         ("POST", "/v1/chat/completions"): 2,
     })
     if request_counts != expected_request_counts:
-        raise SystemExit(f"unexpected fake-endpoint probe set or count; observed={requests}")
+        raise SystemExit(
+            "unexpected fake-endpoint probe set or count; observed="
+            + json.dumps([{"method": r["method"], "path": r["path"], "host": r["host"]} for r in requests])
+        )
     expected_host = f"127.0.0.1:{server.server_port}"
     if any(request["host"] != expected_host for request in requests):
         raise SystemExit(f"a Hermes request reached a host other than the fake provider {expected_host}: {requests}")
     if chat_requests[0]["tools"] not in (None, []):
         raise SystemExit("Hermes exposed tools to the fake provider")
+    if any(request["stream_options"] is not None for request in chat_requests):
+        raise SystemExit("the stream_options compatibility reissue path was not eliminated")
+    if any(request["stream"] is not True for request in chat_requests):
+        raise SystemExit("the request-compatibility override unexpectedly disabled streaming")
     if summary["statuses"] != ["completed", "completed"] or summary["outputs"] != [EXPECTED, EXPECTED]:
         raise SystemExit(f"Hermes profile smoke failed: {summary}, chat_requests={chat_requests}")
     prompt_payloads = [json.dumps(request["messages"], ensure_ascii=False) for request in chat_requests]
@@ -457,6 +548,102 @@ def main() -> int:
         "assistant.delta",
     ]:
         raise SystemExit(f"Hermes POC smoke emitted unexpected events: {summary['event_names']}")
+
+    five_xx_handler = type(
+        "FiveXXSingleWorkerFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "five-xx-model",
+            "fail_chat_status": 500,
+            "observed_requests": [],
+        },
+    )
+    five_xx_server = ThreadingHTTPServer(("127.0.0.1", 0), five_xx_handler)
+    five_xx_server.daemon_threads = True
+    five_xx_thread = threading.Thread(
+        target=five_xx_server.serve_forever,
+        name="whf231-five-xx-fake-provider",
+        daemon=True,
+    )
+    five_xx_thread.start()
+    five_xx_host = f"127.0.0.1:{five_xx_server.server_port}"
+    try:
+        five_xx_summary = asyncio.run(
+            _execute_single_worker_failure_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{five_xx_host}/v1",
+                model="five-xx-model",
+            )
+        )
+    finally:
+        five_xx_server.shutdown()
+        five_xx_server.server_close()
+        five_xx_thread.join(timeout=2)
+    five_xx_chat_requests = [
+        request
+        for request in five_xx_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    if any(request["host"] != five_xx_host for request in five_xx_handler.observed_requests):
+        raise SystemExit("5xx single-worker smoke observed traffic outside its loopback endpoint")
+    if len(five_xx_chat_requests) != 1:
+        raise SystemExit(
+            "one worker must issue exactly one provider request for a pre-delta 5xx; "
+            f"observed {len(five_xx_chat_requests)} at {five_xx_host}"
+        )
+    if five_xx_summary != {"status": "failed", "error_code": "provider_retryable_error"}:
+        raise SystemExit(f"5xx did not preserve the typed retryable worker failure: {five_xx_summary}")
+    if five_xx_chat_requests[0]["stream"] is not True:
+        raise SystemExit("the 5xx patch unexpectedly disabled streaming")
+
+    connection_drop_handler = type(
+        "ConnectionDropSingleWorkerFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "connection-drop-model",
+            "drop_chat_connection": True,
+            "observed_requests": [],
+        },
+    )
+    connection_drop_server = ThreadingHTTPServer(("127.0.0.1", 0), connection_drop_handler)
+    connection_drop_server.daemon_threads = True
+    connection_drop_thread = threading.Thread(
+        target=connection_drop_server.serve_forever,
+        name="whf231-connection-drop-fake-provider",
+        daemon=True,
+    )
+    connection_drop_thread.start()
+    connection_drop_host = f"127.0.0.1:{connection_drop_server.server_port}"
+    try:
+        connection_drop_summary = asyncio.run(
+            _execute_single_worker_failure_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{connection_drop_host}/v1",
+                model="connection-drop-model",
+            )
+        )
+    finally:
+        connection_drop_server.shutdown()
+        connection_drop_server.server_close()
+        connection_drop_thread.join(timeout=2)
+    connection_drop_chat_requests = [
+        request
+        for request in connection_drop_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    if any(request["host"] != connection_drop_host for request in connection_drop_handler.observed_requests):
+        raise SystemExit("connection-drop smoke observed traffic outside its loopback endpoint")
+    if len(connection_drop_chat_requests) != 1:
+        raise SystemExit(
+            "one worker must issue exactly one provider request after a connection drop; "
+            f"observed {len(connection_drop_chat_requests)} at {connection_drop_host}"
+        )
+    if connection_drop_summary != {"status": "failed", "error_code": "provider_retryable_error"}:
+        raise SystemExit(f"connection drop did not preserve the typed retryable worker failure: {connection_drop_summary}")
+    if connection_drop_chat_requests[0]["stream"] is not True:
+        raise SystemExit("the connection-drop path unexpectedly disabled streaming")
 
     primary_handler = type(
         "PrimaryRetryFakeProviderHandler",
@@ -598,6 +785,87 @@ def main() -> int:
         for call in fallback_summary["calls"]
     ):
         raise SystemExit(f"engine revision was not metered per attempt: {fallback_summary}")
+
+    connection_primary_handler = type(
+        "ConnectionDropPrimaryFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "primary-model",
+            "drop_chat_connection": True,
+            "observed_requests": [],
+        },
+    )
+    connection_fallback_handler = type(
+        "ConnectionDropApprovedFallbackFakeProviderHandler",
+        (FakeProviderHandler,),
+        {
+            "expected_model": "fallback-model",
+            "completion_text": "Hermes connection-drop fallback passed.",
+            "observed_requests": [],
+        },
+    )
+    connection_primary_server = ThreadingHTTPServer(("127.0.0.1", 0), connection_primary_handler)
+    connection_fallback_server = ThreadingHTTPServer(("127.0.0.1", 0), connection_fallback_handler)
+    connection_primary_server.daemon_threads = True
+    connection_fallback_server.daemon_threads = True
+    connection_primary_thread = threading.Thread(
+        target=connection_primary_server.serve_forever,
+        name="whf231-connection-primary-provider",
+        daemon=True,
+    )
+    connection_fallback_thread = threading.Thread(
+        target=connection_fallback_server.serve_forever,
+        name="whf231-connection-fallback-provider",
+        daemon=True,
+    )
+    connection_primary_thread.start()
+    connection_fallback_thread.start()
+    connection_primary_host = f"127.0.0.1:{connection_primary_server.server_port}"
+    connection_fallback_host = f"127.0.0.1:{connection_fallback_server.server_port}"
+    try:
+        connection_fallback_summary = asyncio.run(
+            _execute_provider_fallback_smoke(
+                hermes_source,
+                hermes_python,
+                f"http://{connection_primary_host}/v1",
+                f"http://{connection_fallback_host}/v1",
+            )
+        )
+    finally:
+        connection_primary_server.shutdown()
+        connection_fallback_server.shutdown()
+        connection_primary_server.server_close()
+        connection_fallback_server.server_close()
+        connection_primary_thread.join(timeout=2)
+        connection_fallback_thread.join(timeout=2)
+    connection_primary_chat = [
+        request
+        for request in connection_primary_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    connection_fallback_chat = [
+        request
+        for request in connection_fallback_handler.observed_requests
+        if request["method"] == "POST" and request["path"] == "/v1/chat/completions"
+    ]
+    observed_connection_hosts = {
+        request["host"]
+        for request in [*connection_primary_handler.observed_requests, *connection_fallback_handler.observed_requests]
+    }
+    if not observed_connection_hosts <= {connection_primary_host, connection_fallback_host}:
+        raise SystemExit("connection fallback smoke observed traffic outside its two loopback endpoints")
+    if len(connection_primary_chat) != 2 or len(connection_fallback_chat) != 1:
+        raise SystemExit(
+            "connection-drop fallback must use one completion POST in each of two primary workers and one fallback worker; "
+            f"observed primary={len(connection_primary_chat)}, fallback={len(connection_fallback_chat)}"
+        )
+    if (
+        connection_fallback_summary["output"] != "Hermes connection-drop fallback passed."
+        or connection_fallback_summary["fallback_used"] is not True
+        or [call["call_index"] for call in connection_fallback_summary["calls"]] != [1, 2, 3]
+        or [call["status"] for call in connection_fallback_summary["calls"]] != ["error", "error", "success"]
+    ):
+        raise SystemExit(f"Woobe did not retain retry and fallback ownership after a connection drop: {connection_fallback_summary}")
     summary.pop("error_codes")
     print(json.dumps({
         "hermes_commit": HERMES_PIN,
@@ -613,6 +881,24 @@ def main() -> int:
             "fallback_fake_host": fallback_host,
             "fallback_chat_attempts": len(fallback_chat),
             "fallback_result": fallback_summary,
+        },
+        "connection_drop_woobe_fallback_smoke": {
+            "primary_fake_host": connection_primary_host,
+            "primary_chat_attempts": len(connection_primary_chat),
+            "fallback_fake_host": connection_fallback_host,
+            "fallback_chat_attempts": len(connection_fallback_chat),
+            "fallback_used": connection_fallback_summary["fallback_used"],
+            "metered_call_indexes": [call["call_index"] for call in connection_fallback_summary["calls"]],
+        },
+        "one_request_per_worker_smoke": {
+            "five_xx_fake_host": five_xx_host,
+            "five_xx_chat_requests": len(five_xx_chat_requests),
+            "five_xx_result": five_xx_summary,
+            "connection_drop_fake_host": connection_drop_host,
+            "connection_drop_chat_requests": len(connection_drop_chat_requests),
+            "connection_drop_result": connection_drop_summary,
+            "stream_options_rejected_if_present": True,
+            "stream_options_sent": False,
         },
         **summary,
     }, separators=(",", ":")))

@@ -43,9 +43,36 @@ the callback must stay in the Woobe process and cannot cross worker IPC.
 ## Retry, fallback, and metering
 
 The immutable Hermes profile sets `agent.api_max_retries: 1` and
-`agent.auto_recovery_cycles: 0`, so the pinned agent issues at most one provider
-request per isolated worker. Woobe owns a maximum of two primary worker
-attempts, followed by one fallback attempt only when the Agent snapshot
+`agent.auto_recovery_cycles: 0`; the child environment also sets the supported
+`HERMES_STREAM_RETRIES=0`. The profile's documented `model_overrides` disables
+`stream_options` for the exact `openai` model while leaving streaming enabled,
+so a rejection cannot trigger Hermes' compatibility reissue. The OpenAI SDK
+client is pinned with `max_retries=0`.
+
+The pin also contains two retry paths without supported configuration switches:
+the pre-delta 5xx non-streaming probe in
+`agent/chat_completion_helpers.py::_StreamingCall._unmask_server_error_with_nonstreaming`
+and the primary transport rebuild in `agent/turn_api_error.py::_rebuild_primary_once`.
+The isolated worker applies patch `whf-010-hermes-v1-single-provider-request`
+in memory, only for Hermes commit `2e0157dd930767521e3f9ed1a7f61a7b59a0576d`
+and only after both target files and methods match registered SHA-256 digests.
+The patch returns `False` from those two reissue decisions, propagating the
+original typed error to Woobe's bounded retry/fallback policy. A pin or source
+change fails closed. The verified upstream file and method hashes are:
+
+| Target | File SHA-256 | Method source SHA-256 |
+| --- | --- | --- |
+| `agent/chat_completion_helpers.py` / `_unmask_server_error_with_nonstreaming` | `e86cb4b8471a4201c4f3426692226024b4b164844726db21def10a62f1b2c9a3` | `b5fea5e7cbbcbd6f0f738f6484497d6a9424f46c6f42cc3880ef5f8e8edfc4a2` |
+| `agent/turn_api_error.py` / `_rebuild_primary_once` | `29e06b0cea4fcd10bafbe11de6315e8879a7a27a002c807c28c689a6bb409463` | `22defefc0d7da0e90a68ef7067902b5acbfb10a3ecfa70ea117f203b268f6cdd` |
+
+Woobe's version gate and replacements are isolated in
+`hermes_worker_poc/pinned_hermes_patch.py` (SHA-256
+`1d5509ffff902b6b99c6bfe7c6b3cc1496ec03f9bdaa770afaa1174db5314d2b`).
+
+These controls make one **chat-completion inference request** per isolated
+worker. Hermes' endpoint metadata probes remain and are separately recorded by
+the loopback smoke. Woobe owns a maximum of two primary worker attempts,
+followed by one fallback attempt only when the Agent snapshot
 explicitly contains fallback provider, model, and credential bindings. The
 fallback uses the same Project/status/provider checks and its frozen
 ModelSpec. A callback or implicit fallback is never inferred from environment
@@ -88,13 +115,16 @@ PYTHONPATH=packages/woobe-core/src:packages/woobe-api/src \
   --hermes-python /tmp/hermes-whf230-venv/bin/python
 ```
 
-The smoke completed two fixed-response profile turns against one fake endpoint,
-then observed exactly two primary 429 completion requests and one approved
-fallback completion request against a second loopback endpoint. The three
-records showed primary errors at indices 1/2 and fallback success at index 3,
-with the matching Woobe provider/model hashes and pinned engine revision on
-each attempt. All HTTP requests were confined to those loopback hosts; the
-output does not include authorization headers or their hashes.
+The smoke completed two fixed-response profile turns against a fake endpoint
+that rejects `stream_options` if present; both turns streamed successfully and
+sent no `stream_options`. Separate real workers observed exactly one completion
+POST for a pre-delta HTTP 500 and exactly one for a dropped connection, each
+returning `provider_retryable_error`. The A/B path observed two primary 429
+completion requests (one in each Woobe retry worker) and one approved fallback
+completion request; a separate connection-drop A/B path observed the same
+2+1 Woobe-owned attempt pattern. Each sequence returned the fallback response
+and metered call indexes 1/2/3. All fake-provider HTTP traffic stayed on the
+declared loopback endpoints; output omits authorization values and hashes.
 
 The integration is still opt-in and limited to Hermes' OpenAI-compatible,
 single-turn path. The stock Woobe runtime does not bundle the pinned Hermes

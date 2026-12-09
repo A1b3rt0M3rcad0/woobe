@@ -12,6 +12,7 @@ from typing import Any
 
 if __package__:
     from .protocol import MAX_FRAME_BYTES, HermesExecutionEnvelope, HermesExecutionEvent, HermesExecutionResult
+    from .pinned_hermes_patch import apply_pinned_hermes_single_request_patch
 else:
     # The POC launches this file directly, so establish only the package root
     # needed for the local protocol. Hermes itself remains on the explicit
@@ -22,6 +23,9 @@ else:
         HermesExecutionEnvelope,
         HermesExecutionEvent,
         HermesExecutionResult,
+    )
+    from modules.agent.infra.execution.hermes_worker_poc.pinned_hermes_patch import (
+        apply_pinned_hermes_single_request_patch,
     )
 
 _PROTOCOL_STDOUT = sys.stdout
@@ -186,6 +190,11 @@ def main() -> int:
         # stdout is reserved for JSONL frames; upstream logs stay in captured stderr.
         with contextlib.redirect_stdout(sys.stderr):
             from run_agent import AIAgent  # pyright: ignore[reportMissingImports]
+
+            apply_pinned_hermes_single_request_patch(
+                hermes_source=os.environ["WHF_HERMES_SOURCE"],
+                source_revision=os.environ["WHF_HERMES_SOURCE_REVISION"],
+            )
 
             profile_soul = _load_profile_soul()
 

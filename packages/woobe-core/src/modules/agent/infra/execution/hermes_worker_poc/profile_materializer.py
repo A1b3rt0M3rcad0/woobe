@@ -351,6 +351,17 @@ class HermesProfileMaterializer:
         # explicitly, and no credential is written to config.yaml.
         config = {
             "model": {"default": model, "provider": provider, "base_url": base_url},
+            # Hermes' documented request-compatibility policy keeps streaming on
+            # while removing stream_options, whose rejection otherwise triggers
+            # a hidden compatibility reissue inside one Woobe worker.
+            "model_overrides": {
+                "openai": {
+                    model: {
+                        "stream_usage": False,
+                        "unsupported_params": ["stream_options"],
+                    },
+                },
+            },
             "toolsets": [],
             # Hermes' own transient retry loop would hide provider attempts from
             # Woobe metering. One API attempt per worker lets the outer adapter

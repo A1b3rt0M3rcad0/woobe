@@ -80,6 +80,8 @@ def write_probe_worker(path: Path) -> Path:
                 "database_ambient_present": "DATABASE_URL" in os.environ,
                 "safe_mode": os.environ.get("HERMES_SAFE_MODE"),
                 "hermes_source": os.environ.get("WHF_HERMES_SOURCE"),
+                "stream_retries": os.environ.get("HERMES_STREAM_RETRIES"),
+                "hermes_revision": os.environ.get("WHF_HERMES_SOURCE_REVISION"),
             }
             emit({"kind":"result","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "scope_id":frame["scope_id"],"status":"completed",
@@ -422,6 +424,10 @@ async def test_concurrent_scopes_get_distinct_home_cwd_and_secret_environment(
     assert second_probe["safe_mode"] == "1"
     assert first_probe["hermes_source"] == str(source)
     assert second_probe["hermes_source"] == str(source)
+    assert first_probe["stream_retries"] == "0"
+    assert second_probe["stream_retries"] == "0"
+    assert first_probe["hermes_revision"] == "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
+    assert second_probe["hermes_revision"] == "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
     assert first_key not in first.output and second_key not in second.output
 
 
@@ -600,9 +606,28 @@ async def test_pinned_worker_entrypoint_uses_fake_agent_with_tools_disabled(
         ),
         encoding="utf-8",
     )
+    worker_wrapper = tmp_path / "fake_worker_entrypoint.py"
+    woobe_core_source = Path(__file__).resolve().parents[3] / "packages" / "woobe-core" / "src"
+    worker_wrapper.write_text(
+        textwrap.dedent(
+            f"""
+            import sys
+            sys.path.insert(0, {str(woobe_core_source)!r})
+            from modules.agent.infra.execution.hermes_worker_poc import worker
+
+            # This subprocess fixture is intentionally not the registered Hermes pin.
+            # Stub only the pin patch gate so the test can exercise the worker's public
+            # envelope/stream/result path with its fake AIAgent.
+            worker.apply_pinned_hermes_single_request_patch = lambda **_kwargs: "test-fake-pin"
+            worker.main()
+            """
+        ),
+        encoding="utf-8",
+    )
     runner = HermesProcessRunner(
         python_executable=sys.executable,
         hermes_source=source,
+        worker_entrypoint=worker_wrapper,
         isolation_parent=tmp_path,
     )
     envelope = request(
