@@ -482,12 +482,17 @@ async def _execute_structured_output_smoke(
     repo_root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo_root / "packages" / "woobe-core" / "src"))
     from langchain_core.messages import AIMessage
+    from modules.agent.application.dtos.runtime_dtos import AskInput
     from modules.agent.application.interfaces.engine_registry import (
         ENGINE_CONFIG_SCHEMA_VERSION,
         HERMES_ENGINE_ID,
         HERMES_ENGINE_REVISION,
         HERMES_ENGINE_VERSION,
         canonicalize_engine_runtime_config,
+    )
+    from modules.agent.application.interfaces.execution_context import (
+        current_execution,
+        new_execution_context,
     )
     from modules.agent.application.use_cases.structured_output_contract import (
         validate_output_against_contract,
@@ -500,11 +505,17 @@ async def _execute_structured_output_smoke(
         ModelTypes,
         model_spec_hash,
     )
+    from modules.agent.domain.events import AgentExecutionCompletedV1
     from modules.agent.infra.execution.hermes_agent_loop_adapter import (
         HermesAgentLoopAdapter,
     )
+    from modules.agent.infra.execution.execution_instrumentation import aggregate_usage
     from modules.agent.infra.execution.hermes_worker_poc.runner import (
         HermesProcessRunner,
+    )
+    from modules.agent.infra.execution.runtime_streaming import (
+        RuntimeStreamChannel,
+        current_runtime_stream,
     )
     from modules.agent.infra.execution.structured_output_ask_use_case import (
         StructuredOutputAskAgentUseCase,
@@ -559,6 +570,7 @@ async def _execute_structured_output_smoke(
             "model_spec": model_spec.as_dict(),
             "model_spec_hash": model_spec_hash(model_spec),
             "runtime_config": runtime_config,
+            "response_format": response_format,
         },
     )
     ask_use_case = StructuredOutputAskAgentUseCase.__new__(
@@ -598,19 +610,138 @@ async def _execute_structured_output_smoke(
         python_executable=hermes_python,
         hermes_source=hermes_source,
     )
+
+    class _Outbox:
+        def __init__(self) -> None:
+            self.events: list[Any] = []
+
+        async def write(self, event: Any) -> None:
+            self.events.append(event)
+
+    class _Runs:
+        async def get_by_id(self, _run_id: Any) -> None:
+            return None
+
+    class _Transactions:
+        def __init__(self) -> None:
+            self.outbox: _Outbox | None = None
+
+        async def run(self, operation: Any) -> Any:
+            self.outbox = _Outbox()
+            repositories = SimpleNamespace(
+                messages=object(),
+                sessions=object(),
+                runs=_Runs(),
+            )
+            return await operation(repositories, self.outbox)
+
+    class _Finalizer(StructuredOutputAskAgentUseCase):
+        def __init__(self) -> None:
+            self._transactions = _Transactions()
+
+        async def _hot_terminal_pending(self, **_kwargs: Any) -> None:
+            return None
+
+        async def _hot_persisted(self, _status: str) -> None:
+            return None
+
+        async def _do_save_assistant_message(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(id=uuid4())
+
+    finalizer = _Finalizer()
+    session = SimpleNamespace(
+        id=uuid4(),
+        project_id=agent.project_id,
+        agent_id=agent.id,
+    )
+    input_dto = AskInput(
+        project_id=agent.project_id,
+        agent_id=agent.id,
+        session_id=session.id,
+        message="Return a structured answer.",
+        execution_context="draft",
+    )
+    execution_context = new_execution_context()
+    execution_context.run_id = uuid4()
+    execution_context.trace_id = uuid4()
+    execution_context.execution_context = "draft"
+    stream = RuntimeStreamChannel(run_id=execution_context.run_id)
+    stream.bind_execution(
+        trace_id=execution_context.trace_id,
+        session_id=session.id,
+        project_id=agent.project_id,
+        agent_id=agent.id,
+    )
+    stream_token = current_runtime_stream.set(stream)
+    execution_token = current_execution.set(execution_context)
     with tempfile.TemporaryDirectory(prefix="whf237-structured-profiles-") as storage_root:
-        execution = await HermesAgentLoopAdapter(
-            runner=runner,
-            profile_storage_root=storage_root,
-        ).execute(request)
+        try:
+            execution = await HermesAgentLoopAdapter(
+                runner=runner,
+                profile_storage_root=storage_root,
+            ).execute(request)
+            execution_context.execution = execution
+            usage, usage_complete, cost_status = aggregate_usage(execution.llm_calls)
+            ask_output = await finalizer._finalize(
+                session=session,
+                agent=agent,
+                input_dto=input_dto,
+                trace_id=execution_context.trace_id,
+                answer=execution.result.content,
+                usage=usage,
+                response_model=model_spec.model_id,
+                response_provider="openai_compatible",
+                llm_latency_ms=sum(call.get("latency_ms", 0) for call in execution.llm_calls),
+                sources=[],
+                parsed_output=json.loads(
+                    ask_use_case._clean_json_answer(execution.result.content)
+                ),
+                output_parse_error=None,
+                tool_calls_recorded=[],
+                fallback_used=execution.fallback_used,
+                fallback_info_result=execution.fallback_info,
+                json_format_latency_ms=0,
+            )
+        finally:
+            current_execution.reset(execution_token)
+            current_runtime_stream.reset(stream_token)
 
     parsed_output = json.loads(ask_use_case._clean_json_answer(execution.result.content))
     errors = validate_output_against_contract(parsed_output, schema)
     if errors:
         raise SystemExit("structured smoke result did not satisfy the frozen OutputContract")
+    if stream.public_output != execution.result.content:
+        raise SystemExit("unvalidated structured output reached the public runtime stream")
+    if ask_output.status != "completed" or ask_output.parsed_output != parsed_output:
+        raise SystemExit("Woobe finalizer did not return the validated parsed OutputContract output")
+    outbox_events = finalizer._transactions.outbox.events
+    completed_events = [
+        event for event in outbox_events if isinstance(event, AgentExecutionCompletedV1)
+    ]
+    if len(completed_events) != 1:
+        raise SystemExit("Woobe finalizer did not persist one AgentExecutionCompletedV1 event")
+    terminal_event = next(
+        (
+            event
+            for event in completed_events[0].payload["execution_events"]
+            if event["event_type"] == "agent.execution.completed"
+        ),
+        None,
+    )
+    if (
+        completed_events[0].payload.get("parsed_output") != parsed_output
+        or terminal_event is None
+        or terminal_event.get("status") != "success"
+    ):
+        raise SystemExit("terminal execution event did not record validated output as completed")
     return {
         "answer": execution.result.content,
         "parsed_output": parsed_output,
+        "streamed_public_output": stream.public_output,
+        "ask_output_status": ask_output.status,
+        "ask_output_parsed_output": ask_output.parsed_output,
+        "terminal_event_type": completed_events[0].event_type,
+        "terminal_execution_status": terminal_event["status"],
         "tool_calls": len(tool_calls),
         "calls": [
             {
@@ -831,6 +962,15 @@ def main() -> int:
         raise SystemExit("the repair did not contain only its candidate/schema without replaying history")
     if structured_summary["answer"] != '{"answer":"repaired"}' or structured_summary["parsed_output"] != {"answer": "repaired"}:
         raise SystemExit(f"Hermes structured output repair did not produce valid output: {structured_summary}")
+    if structured_summary["streamed_public_output"] != structured_summary["answer"]:
+        raise SystemExit("the public runtime stream exposed output other than the validated answer")
+    if (
+        structured_summary["ask_output_status"] != "completed"
+        or structured_summary["ask_output_parsed_output"] != structured_summary["parsed_output"]
+        or structured_summary["terminal_event_type"] != "agent.execution.completed.v1"
+        or structured_summary["terminal_execution_status"] != "success"
+    ):
+        raise SystemExit(f"Woobe did not finalize structured output as completed: {structured_summary}")
     if structured_summary["tool_calls"] != 0:
         raise SystemExit(f"structured repair executed a Woobe tool: {structured_summary}")
     if [call["phase"] for call in structured_summary["calls"]] != [

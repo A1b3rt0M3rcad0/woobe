@@ -42,7 +42,7 @@ from modules.agent.application.interfaces.provider_runtime_binding import (
 )
 from modules.agent.domain.model_spec import ModelModalities, ModelSpec, model_spec_hash
 from modules.agent.domain.provider_identity import canonical_provider_key
-from modules.agent.application.use_cases.structured_output_contract import (
+from modules.agent.application.interfaces.structured_output_contract import (
     format_contract_errors,
     normalize_contract_for_prompt,
     validate_output_against_contract,
