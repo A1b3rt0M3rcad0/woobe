@@ -76,6 +76,31 @@ def write_probe_worker(path: Path) -> Path:
     return path
 
 
+def write_escaped_secret_event_worker(path: Path) -> Path:
+    path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import os
+            import sys
+
+            frame = json.loads(sys.stdin.readline())
+            event = {
+                "kind": "event", "schema_version": 1,
+                "request_id": frame["request_id"], "event_id": "secret-event",
+                "source_sequence": 1, "name": "worker.started",
+                "data": {"detail": "prefix" + os.environ["OPENAI_API_KEY"] + "suffix"},
+            }
+            encoded = json.dumps(event, separators=(",", ":"))
+            assert os.environ["OPENAI_API_KEY"].encode() not in encoded.encode()
+            print(encoded, flush=True)
+            """
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def write_slow_child_worker(path: Path) -> Path:
     path.write_text(
         textwrap.dedent(
@@ -233,6 +258,43 @@ def test_protocol_frames_reject_secret_bearing_events_and_malformed_results() ->
                 "error_code": None,
             }
         )
+
+
+@pytest.mark.asyncio
+async def test_request_rejects_secret_inside_json_escaped_prompt(tmp_path: Path) -> None:
+    secret = "fake-only\tprovider-key"
+    envelope = request(prompt=f"echo {secret}")
+    encoded = envelope.to_json_line().encode("utf-8")
+    assert secret.encode("utf-8") not in encoded
+    assert secret in parse_json_frame(encoded[:-1])["prompt"]
+
+    source = tmp_path / "hermes-source"
+    source.mkdir()
+    runner = HermesProcessRunner(
+        python_executable=sys.executable,
+        worker_entrypoint=write_probe_worker(tmp_path / "probe_worker.py"),
+        hermes_source=source,
+        isolation_parent=tmp_path,
+    )
+    with pytest.raises(HermesProtocolError, match="cannot appear in request"):
+        await runner.execute(envelope, provider_api_key=secret)
+
+
+@pytest.mark.asyncio
+async def test_event_rejects_json_escaped_secret_before_callback(tmp_path: Path) -> None:
+    secret = "fake-only\tprovider-key"
+    source = tmp_path / "hermes-source"
+    source.mkdir()
+    runner = HermesProcessRunner(
+        python_executable=sys.executable,
+        worker_entrypoint=write_escaped_secret_event_worker(tmp_path / "escaped_secret_worker.py"),
+        hermes_source=source,
+        isolation_parent=tmp_path,
+    )
+    observed_events: list[HermesExecutionEvent] = []
+    with pytest.raises(HermesProtocolError, match="contains provider credential"):
+        await runner.execute(request(), provider_api_key=secret, on_event=observed_events.append)
+    assert observed_events == []
 
 
 @pytest.mark.asyncio

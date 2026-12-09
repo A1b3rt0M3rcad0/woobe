@@ -8,7 +8,7 @@ import os
 import shutil
 import signal
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 from .protocol import (
@@ -23,6 +23,20 @@ from .protocol import (
 EventCallback = Callable[[HermesExecutionEvent], object | Awaitable[object]]
 MAX_STDERR_BYTES = 32 * 1024
 MAX_EVENTS = 1024
+
+
+def _contains_secret(value: object, secret: str) -> bool:
+    """Check decoded JSON values so escaped strings cannot bypass secret checks."""
+    if isinstance(value, str):
+        return secret in value
+    if isinstance(value, Mapping):
+        return any(
+            (isinstance(key, str) and secret in key) or _contains_secret(child, secret)
+            for key, child in value.items()
+        )
+    if isinstance(value, list):
+        return any(_contains_secret(child, secret) for child in value)
+    return False
 
 
 class HermesWorkerError(RuntimeError):
@@ -71,8 +85,9 @@ class HermesProcessRunner:
         if "\x00" in provider_api_key or "\n" in provider_api_key or "\r" in provider_api_key:
             raise HermesWorkerError("provider credential is invalid")
 
+        request_mapping = envelope.to_mapping()
         request_line = envelope.to_json_line().encode("utf-8")
-        if provider_api_key.encode("utf-8") in request_line:
+        if _contains_secret(request_mapping, provider_api_key) or provider_api_key.encode("utf-8") in request_line:
             raise HermesProtocolError("provider credential cannot appear in request frame")
 
         run_root = Path(tempfile.mkdtemp(prefix="hermes-poc-", dir=self.isolation_parent))
@@ -219,9 +234,9 @@ class HermesProcessRunner:
                 break
             if len(line) > MAX_FRAME_BYTES or not line.endswith(b"\n"):
                 raise HermesProtocolError("worker frame exceeds byte limit")
-            if provider_api_key.encode("utf-8") in line:
-                raise HermesProtocolError("worker frame contains provider credential")
             frame = parse_json_frame(line[:-1])
+            if _contains_secret(frame, provider_api_key) or provider_api_key.encode("utf-8") in line:
+                raise HermesProtocolError("worker frame contains provider credential")
             kind = frame.get("kind")
             if result is not None:
                 raise HermesProtocolError("worker emitted a frame after its result")
