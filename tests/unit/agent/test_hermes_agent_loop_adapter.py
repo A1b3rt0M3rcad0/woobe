@@ -39,8 +39,8 @@ from modules.agent.infra.execution.runtime_streaming import (
     current_runtime_stream,
 )
 from modules.agent.infra.execution.strategies.resolver import (
-    BuiltinExecutionStrategyResolver,
     EngineAwareExecutionAdapter,
+    build_execution_strategy_resolver,
 )
 from modules.agent.infra.execution.hermes_agent_loop_adapter import (
     HermesAgentLoopUnsupportedError,
@@ -358,7 +358,7 @@ def test_minimal_execution_strategy_binding_keeps_engine_identity_separate() -> 
 
 
 @pytest.mark.asyncio
-async def test_builtin_resolver_dispatches_pinned_engine_without_changing_catalog(
+async def test_composed_resolver_dispatches_pinned_engine_without_changing_catalog(
     monkeypatch,
 ) -> None:
     from modules.agent.infra.execution.strategies import resolver as resolver_module
@@ -382,7 +382,7 @@ async def test_builtin_resolver_dispatches_pinned_engine_without_changing_catalo
         "_BUILTIN_EXECUTION_STRATEGY_FACTORIES",
         {"standard": lambda: _FakeStrategy()},
     )
-    resolver = BuiltinExecutionStrategyResolver(hermes_adapter=_FakeExecutable())
+    resolver = build_execution_strategy_resolver(hermes_adapter=_FakeExecutable())
     executable = resolver.resolve("standard")
     execution = await executable.execute(_request())
 
@@ -421,7 +421,7 @@ async def test_missing_pinned_runtime_configuration_fails_before_standard_factor
 ) -> None:
     monkeypatch.delenv("WOOBE_HERMES_SOURCE_DIR", raising=False)
     monkeypatch.delenv("WOOBE_HERMES_PYTHON", raising=False)
-    resolver = BuiltinExecutionStrategyResolver()
+    resolver = build_execution_strategy_resolver()
 
     with pytest.raises(EngineRuntimeUnavailableError, match="Pinned Hermes runtime paths"):
         await resolver.resolve("standard").execute(_request())

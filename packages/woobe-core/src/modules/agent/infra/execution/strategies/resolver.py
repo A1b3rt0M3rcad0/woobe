@@ -32,16 +32,9 @@ class BuiltinExecutionStrategyResolver:
 
     __slots__ = ("_strategies",)
 
-    def __init__(
-        self,
-        *,
-        hermes_adapter: ExecutableExecutionStrategy | None = None,
-    ) -> None:
+    def __init__(self) -> None:
         self._strategies: dict[str, ExecutableExecutionStrategy] = {
-            name: EngineAwareExecutionAdapter(
-                standard=StrategyExecutionRunner(factory()),
-                hermes=hermes_adapter,
-            )
+            name: StrategyExecutionRunner(factory())
             for name, factory in _BUILTIN_EXECUTION_STRATEGY_FACTORIES.items()
         }
 
@@ -50,6 +43,26 @@ class BuiltinExecutionStrategyResolver:
         if strategy is None:
             raise ValueError(f"Unsupported execution strategy: {name}")
         return strategy
+
+
+class _EngineAwareExecutionStrategyResolver:
+    """Add engine dispatch outside the built-in algorithm registry."""
+
+    __slots__ = ("_strategies", "_hermes_adapter")
+
+    def __init__(
+        self,
+        strategies: ExecutionStrategyResolver,
+        hermes_adapter: ExecutableExecutionStrategy | None,
+    ) -> None:
+        self._strategies = strategies
+        self._hermes_adapter = hermes_adapter
+
+    def resolve(self, name: str) -> ExecutableExecutionStrategy:
+        return EngineAwareExecutionAdapter(
+            standard=self._strategies.resolve(name),
+            hermes=self._hermes_adapter,
+        )
 
 
 def build_execution_strategy_resolver(
@@ -61,4 +74,7 @@ def build_execution_strategy_resolver(
         if hermes_adapter is not None
         else build_configured_engine_adapter()
     )
-    return BuiltinExecutionStrategyResolver(hermes_adapter=configured_adapter)
+    return _EngineAwareExecutionStrategyResolver(
+        BuiltinExecutionStrategyResolver(),
+        hermes_adapter=configured_adapter,
+    )
