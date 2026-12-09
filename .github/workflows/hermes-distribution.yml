@@ -66,13 +66,19 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/$EVIDENCE_DIR"
           version_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-python-version.log"
           if nix eval --raw .#packages.x86_64-linux.minimal.passthru.python.version > "$version_log" 2>&1; then
-            nix_version="$(cat "$version_log")"
+            nix_version="$(grep -E '^3\.14\.9(\+[^[:space:]]+)?$' "$version_log" | tail -n 1)"
           else
             status=$?
             detail="$(tr '\n' ' ' < "$version_log" | tail -c 1200)"
             printf '::error title=Hermes Python evaluation failed::%s\n' "$detail"
             cat "$version_log"
             exit "$status"
+          fi
+          if [[ -z "$nix_version" ]]; then
+            detail="$(tr '\n' ' ' < "$version_log" | tail -c 1200)"
+            printf '::error title=Hermes Python version missing from Nix evaluation::%s\n' "$detail"
+            cat "$version_log"
+            exit 1
           fi
           case "$nix_version" in
             3.14.9|3.14.9+*) ;;
