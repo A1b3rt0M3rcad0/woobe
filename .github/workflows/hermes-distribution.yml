@@ -139,16 +139,26 @@ jobs:
       - name: Verify built payload and write distribution inventories
         run: |
           set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/$EVIDENCE_DIR"
           python_version='${{ steps.python.outputs.python_version }}'
           if [[ -z "$python_version" ]]; then
             printf '::error title=Hermes Python output missing::the Nix runtime version step produced no output\n'
             exit 1
           fi
-          python scripts/ci/verify_hermes_distribution.py \
+          payload_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/payload-verification.log"
+          if python scripts/ci/verify_hermes_distribution.py \
             --source "$HERMES_SOURCE" \
             --artifact '${{ steps.build.outputs.output_path }}' \
             --python-version "$python_version" \
-            --evidence-dir "$EVIDENCE_DIR"
+            --evidence-dir "$EVIDENCE_DIR" > "$payload_log" 2>&1; then
+            cat "$payload_log"
+          else
+            status=$?
+            detail="$(tr '\r\n' '  ' < "$payload_log" | tail -c 1800)"
+            printf '::error title=Hermes payload verification failed::%s\n' "$detail"
+            cat "$payload_log"
+            exit "$status"
+          fi
 
       - name: Generate SPDX SBOM for the realized Nix runtime closure
         working-directory: .hermes-upstream
