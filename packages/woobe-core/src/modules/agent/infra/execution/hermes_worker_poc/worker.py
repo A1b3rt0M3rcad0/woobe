@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import os
 import sys
@@ -78,7 +77,7 @@ def main() -> int:
         # The pin's documented direct API is run_agent.AIAgent.run_conversation.
         # stdout is reserved for JSONL frames; upstream logs stay in captured stderr.
         with contextlib.redirect_stdout(sys.stderr):
-            AIAgent = importlib.import_module("run_agent").AIAgent
+            from run_agent import AIAgent  # pyright: ignore[reportMissingImports]
 
             agent = AIAgent(
                 base_url=envelope.base_url,
