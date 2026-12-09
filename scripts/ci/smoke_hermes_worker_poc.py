@@ -126,7 +126,10 @@ def _verify_pin(source: Path) -> None:
 async def _execute(hermes_source: Path, hermes_python: Path, endpoint: str) -> dict[str, Any]:
     repo_root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo_root / "packages" / "woobe-core" / "src"))
-    from modules.agent.infra.execution.hermes_worker_poc.protocol import HermesExecutionEnvelope
+    from modules.agent.infra.execution.hermes_worker_poc.protocol import (
+        HermesConversationMessage,
+        HermesExecutionEnvelope,
+    )
     from modules.agent.infra.execution.hermes_worker_poc.profile_materializer import HermesProfileMaterializer
     from modules.agent.infra.execution.hermes_worker_poc.runner import HermesProcessRunner
     from modules.agent.infra.execution.hermes_worker_poc.source_pin import verify_registered_hermes_source
@@ -196,6 +199,10 @@ async def _execute(hermes_source: Path, hermes_python: Path, endpoint: str) -> d
                 base_url=endpoint,
                 prompt=PROMPT,
                 deadline_seconds=60.0,
+                conversation_history=(
+                    HermesConversationMessage("user", "Earlier synthetic question."),
+                    HermesConversationMessage("assistant", "Earlier synthetic answer."),
+                ),
             )
             result = await runner.execute(
                 envelope,
@@ -274,7 +281,14 @@ def main() -> int:
         raise SystemExit("the updated Draft SOUL was not loaded after restarting the worker")
     if any(DRAFT_V1_MARKER in payload for payload in prompt_payloads):
         raise SystemExit("the superseded Draft SOUL leaked into a worker")
-    if summary["event_names"] != ["worker.started", "worker.started"]:
+    if any("Earlier synthetic question." not in payload for payload in prompt_payloads):
+        raise SystemExit("the Woobe conversation history was not mapped into the Hermes request")
+    if summary["event_names"] != [
+        "worker.started",
+        "assistant.delta",
+        "worker.started",
+        "assistant.delta",
+    ]:
         raise SystemExit(f"Hermes POC smoke emitted unexpected events: {summary['event_names']}")
     summary.pop("error_codes")
     print(json.dumps({

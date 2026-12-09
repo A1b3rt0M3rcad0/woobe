@@ -352,9 +352,9 @@ async def test_runner_uses_profile_state_and_explicit_child_environment(tmp_path
             }
             def emit(value):
                 print(json.dumps(value, separators=(",", ":")), flush=True)
-            emit({"kind":"event","schema_version":1,"request_id":frame["request_id"],
+            emit({"kind":"event","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "event_id":"event-started","source_sequence":1,"name":"worker.started","data":{}})
-            emit({"kind":"result","schema_version":1,"request_id":frame["request_id"],
+            emit({"kind":"result","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "scope_id":frame["scope_id"],"status":"completed",
                   "output":json.dumps(data),"error_code":None})
             """

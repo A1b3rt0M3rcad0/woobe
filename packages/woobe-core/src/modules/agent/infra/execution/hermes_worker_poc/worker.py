@@ -24,10 +24,12 @@ else:
         HermesExecutionResult,
     )
 
+_PROTOCOL_STDOUT = sys.stdout
+
 
 def _emit(frame: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(frame, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
-    sys.stdout.flush()
+    _PROTOCOL_STDOUT.write(json.dumps(frame, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+    _PROTOCOL_STDOUT.flush()
 
 
 def _event(envelope: HermesExecutionEnvelope) -> HermesExecutionEvent:
@@ -38,6 +40,29 @@ def _event(envelope: HermesExecutionEnvelope) -> HermesExecutionEvent:
         name="worker.started",
         data={},
     )
+
+
+def _delta_callback(envelope: HermesExecutionEnvelope):
+    sequence = 1
+
+    def emit_delta(text: object) -> None:
+        nonlocal sequence
+        if not isinstance(text, str) or not text:
+            return
+        # Keep every event comfortably below the strict frame byte limit, even
+        # when Hermes hands the callback a large provider chunk.
+        for offset in range(0, len(text), 1024):
+            sequence += 1
+            event = HermesExecutionEvent(
+                request_id=envelope.request_id,
+                event_id=f"{envelope.request_id[:96]}:delta:{sequence}",
+                source_sequence=sequence,
+                name="assistant.delta",
+                data={"text": text[offset : offset + 1024]},
+            )
+            _emit(event.to_mapping())
+
+    return emit_delta
 
 
 def _write_result(envelope: HermesExecutionEnvelope, result: HermesExecutionResult) -> None:
@@ -121,6 +146,7 @@ def main() -> int:
                 enabled_toolsets=[],
                 disabled_toolsets=[],
                 quiet_mode=True,
+                stream_delta_callback=_delta_callback(envelope),
                 ephemeral_system_prompt=profile_soul,
                 skip_context_files=True,
                 load_soul_identity=False,
@@ -141,7 +167,13 @@ def main() -> int:
                     error_code="tools_not_empty",
                 )
             else:
-                turn = agent.run_conversation(envelope.prompt)
+                turn = agent.run_conversation(
+                    envelope.prompt,
+                    conversation_history=[
+                        message.to_mapping()
+                        for message in envelope.conversation_history
+                    ],
+                )
                 output = turn.get("final_response") if isinstance(turn, dict) else None
                 completed = isinstance(turn, dict) and turn.get("completed") is True
                 if completed and isinstance(output, str) and len(output) <= 48 * 1024:

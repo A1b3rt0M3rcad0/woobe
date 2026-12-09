@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import redirect_stdout
 import hashlib
+from io import StringIO
 import json
 import sys
 import textwrap
@@ -10,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from modules.agent.infra.execution.hermes_worker_poc.protocol import (
+    HermesConversationMessage,
     HermesExecutionEnvelope,
     HermesExecutionEvent,
     HermesExecutionResult,
@@ -21,9 +24,16 @@ from modules.agent.infra.execution.hermes_worker_poc.runner import (
     HermesWorkerCancelled,
     HermesWorkerTimeout,
 )
+from modules.agent.infra.execution.hermes_worker_poc import worker as hermes_worker
 
 
-def request(*, request_id: str = "run-a", scope_id: str = "scope-a", prompt: str = "hello") -> HermesExecutionEnvelope:
+def request(
+    *,
+    request_id: str = "run-a",
+    scope_id: str = "scope-a",
+    prompt: str = "hello",
+    history: tuple[HermesConversationMessage, ...] = (),
+) -> HermesExecutionEnvelope:
     return HermesExecutionEnvelope(
         request_id=request_id,
         scope_id=scope_id,
@@ -32,6 +42,7 @@ def request(*, request_id: str = "run-a", scope_id: str = "scope-a", prompt: str
         base_url="http://127.0.0.1:8765/v1",
         prompt=prompt,
         deadline_seconds=5.0,
+        conversation_history=history,
     )
 
 
@@ -48,7 +59,7 @@ def write_probe_worker(path: Path) -> Path:
             frame = json.loads(sys.stdin.readline())
             def emit(value):
                 print(json.dumps(value, separators=(",", ":")), flush=True)
-            emit({"kind":"event","schema_version":1,"request_id":frame["request_id"],
+            emit({"kind":"event","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "event_id":"started-"+frame["request_id"],"source_sequence":1,
                   "name":"worker.started","data":{}})
             def digest(value):
@@ -66,7 +77,7 @@ def write_probe_worker(path: Path) -> Path:
                 "safe_mode": os.environ.get("HERMES_SAFE_MODE"),
                 "hermes_source": os.environ.get("WHF_HERMES_SOURCE"),
             }
-            emit({"kind":"result","schema_version":1,"request_id":frame["request_id"],
+            emit({"kind":"result","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "scope_id":frame["scope_id"],"status":"completed",
                   "output":json.dumps(probe,sort_keys=True),"error_code":None})
             """
@@ -86,7 +97,7 @@ def write_escaped_secret_event_worker(path: Path) -> Path:
 
             frame = json.loads(sys.stdin.readline())
             event = {
-                "kind": "event", "schema_version": 1,
+                "kind": "event", "schema_version": frame["schema_version"],
                 "request_id": frame["request_id"], "event_id": "secret-event",
                 "source_sequence": 1, "name": "worker.started",
                 "data": {"detail": "prefix" + os.environ["OPENAI_API_KEY"] + "suffix"},
@@ -118,7 +129,7 @@ def write_slow_child_worker(path: Path) -> Path:
                 "urllib.request.urlopen(" + repr(late_url) + ",timeout=1).read()"
             )
             subprocess.Popen([sys.executable, "-c", code])
-            print(json.dumps({"kind":"event","schema_version":1,
+            print(json.dumps({"kind":"event","schema_version":frame["schema_version"],
                 "request_id":frame["request_id"],"event_id":"started-"+frame["request_id"],
                 "source_sequence":1,"name":"worker.started","data":{}},separators=(",",":")),flush=True)
             time.sleep(30)
@@ -146,10 +157,10 @@ def write_result_with_child_worker(path: Path) -> Path:
             subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             def emit(value):
                 print(json.dumps(value,separators=(",",":")),flush=True)
-            emit({"kind":"event","schema_version":1,"request_id":frame["request_id"],
+            emit({"kind":"event","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "event_id":"started-"+frame["request_id"],"source_sequence":1,
                   "name":"worker.started","data":{}})
-            emit({"kind":"result","schema_version":1,"request_id":frame["request_id"],
+            emit({"kind":"result","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "scope_id":frame["scope_id"],"status":"completed","output":"done","error_code":None})
             """
         ),
@@ -179,7 +190,12 @@ def write_deadline_worker(path: Path, pid_path: Path) -> Path:
 
 
 def test_envelope_roundtrips_and_has_no_credential_or_callback_fields() -> None:
-    envelope = request()
+    envelope = request(
+        history=(
+            HermesConversationMessage("user", "synthetic earlier question"),
+            HermesConversationMessage("assistant", "synthetic earlier answer"),
+        )
+    )
 
     encoded = envelope.to_json_line()
     decoded = HermesExecutionEnvelope.from_json_line(encoded)
@@ -189,6 +205,7 @@ def test_envelope_roundtrips_and_has_no_credential_or_callback_fields() -> None:
     assert "api_key" not in encoded
     assert "callback" not in encoded
     assert "protected_context" not in encoded
+    assert "synthetic earlier question" in encoded
 
     event = HermesExecutionEvent(
         request_id="run-a", event_id="event-a", source_sequence=1, name="worker.started", data={"scope": "scope-a"}
@@ -200,12 +217,39 @@ def test_envelope_roundtrips_and_has_no_credential_or_callback_fields() -> None:
     assert HermesExecutionResult.from_mapping(result.to_mapping()) == result
 
 
+def test_conversation_history_rejects_roles_and_unbounded_content() -> None:
+    with pytest.raises(HermesProtocolError, match="role"):
+        HermesConversationMessage("system", "untrusted system context")
+    with pytest.raises(HermesProtocolError, match="message limit"):
+        request(history=tuple(HermesConversationMessage("user", "x") for _ in range(65)))
+
+
+def test_worker_stream_deltas_remain_protocol_frames_during_upstream_log_redirect(
+    monkeypatch,
+) -> None:
+    protocol_stdout = StringIO()
+    redirected_stdout = StringIO()
+    monkeypatch.setattr(hermes_worker, "_PROTOCOL_STDOUT", protocol_stdout)
+    callback = hermes_worker._delta_callback(request())
+
+    with redirect_stdout(redirected_stdout):
+        callback("synthetic delta")
+
+    assert redirected_stdout.getvalue() == ""
+    event = HermesExecutionEvent.from_mapping(
+        parse_json_frame(protocol_stdout.getvalue().strip())
+    )
+    assert event.name == "assistant.delta"
+    assert event.source_sequence == 2
+    assert event.data == {"text": "synthetic delta"}
+
+
 @pytest.mark.parametrize(
     "payload",
     [
-        {"kind": "request", "schema_version": 2},
-        {"kind": "request", "schema_version": 1, "api_key": "must-not-cross-ipc"},
-        {"kind": "request", "schema_version": 1, "callbacks": []},
+        {"kind": "request", "schema_version": 3},
+        {"kind": "request", "schema_version": 2, "api_key": "must-not-cross-ipc"},
+        {"kind": "request", "schema_version": 2, "callbacks": []},
     ],
 )
 def test_envelope_rejects_unknown_schema_and_sensitive_fields(payload: dict[str, object]) -> None:
@@ -237,7 +281,7 @@ def test_protocol_frames_reject_secret_bearing_events_and_malformed_results() ->
         HermesExecutionEvent.from_mapping(
             {
                 "kind": "event",
-                "schema_version": 1,
+                "schema_version": 2,
                 "request_id": "run-a",
                 "event_id": "event-a",
                 "source_sequence": 1,
@@ -250,7 +294,7 @@ def test_protocol_frames_reject_secret_bearing_events_and_malformed_results() ->
         HermesExecutionResult.from_mapping(
             {
                 "kind": "result",
-                "schema_version": 1,
+                "schema_version": 2,
                 "request_id": "run-a",
                 "scope_id": "scope-a",
                 "status": "completed",
@@ -486,6 +530,65 @@ async def test_successful_result_stops_background_process_group_before_late_effe
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_pinned_worker_entrypoint_uses_fake_agent_with_tools_disabled(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "fake-hermes-source"
+    source.mkdir()
+    (source / "run_agent.py").write_text(
+        textwrap.dedent(
+            """
+            class AIAgent:
+                def __init__(self, **kwargs):
+                    assert kwargs["enabled_toolsets"] == []
+                    assert kwargs["disabled_toolsets"] == []
+                    assert kwargs["max_iterations"] == 1
+                    assert kwargs["skip_context_files"] is True
+                    assert kwargs["skip_memory"] is True
+                    assert kwargs["skip_background_review"] is True
+                    self.callback = kwargs["stream_delta_callback"]
+                    self.tools = []
+
+                def run_conversation(self, prompt, *, conversation_history):
+                    assert prompt == "synthetic worker prompt"
+                    assert conversation_history == [
+                        {"role": "user", "content": "synthetic earlier turn"}
+                    ]
+                    self.callback("synthetic fake-provider answer")
+                    return {"completed": True, "final_response": "synthetic fake-provider answer"}
+
+                def close(self):
+                    return None
+            """
+        ),
+        encoding="utf-8",
+    )
+    runner = HermesProcessRunner(
+        python_executable=sys.executable,
+        hermes_source=source,
+        isolation_parent=tmp_path,
+    )
+    envelope = request(
+        request_id="worker-fake-agent",
+        scope_id="worker-fake-agent-scope",
+        prompt="synthetic worker prompt",
+        history=(HermesConversationMessage("user", "synthetic earlier turn"),),
+    )
+    events: list[HermesExecutionEvent] = []
+
+    result = await runner.execute(
+        envelope,
+        provider_api_key="fake-only-worker-key",
+        on_event=events.append,
+    )
+
+    assert result.status == "completed"
+    assert result.output == "synthetic fake-provider answer"
+    assert [event.name for event in events] == ["worker.started", "assistant.delta"]
+    assert events[1].data == {"text": "synthetic fake-provider answer"}
 
 
 @pytest.mark.asyncio
