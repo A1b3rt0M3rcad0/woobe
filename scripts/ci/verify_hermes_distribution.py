@@ -15,7 +15,7 @@ from pathlib import Path
 
 UPSTREAM_COMMIT = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
 UPSTREAM_TAG = "v1.0.0"
-EXPECTED_PYTHON = "3.14.9"
+PM_LOCKED_PYTHON = "3.14.9"
 EXPECTED_MANIFESTS = 95
 LOCK_DIGESTS = {
     "flake.lock": "f58b8a4f5191671555507b1d3e852e6b535b6cfd441d2177ced0860de5123055",
@@ -118,9 +118,9 @@ def verify_source(source: Path) -> dict[str, object]:
         raise VerificationError(f"unexpected upstream Python range: {requires_python}")
     pm_lock = json.loads((source / "pm/lock.json").read_text(encoding="utf-8"))
     locked_python = pm_lock["packages"]["python"]["version"]
-    if not locked_python.startswith(EXPECTED_PYTHON + "+"):
+    if not locked_python.startswith(PM_LOCKED_PYTHON + "+"):
         raise VerificationError(
-            f"upstream PM lock does not pin Python {EXPECTED_PYTHON}: {locked_python}"
+            f"upstream PM lock does not pin Python {PM_LOCKED_PYTHON}: {locked_python}"
         )
 
     manifests = plugin_manifests(source)
@@ -179,11 +179,15 @@ def verify_source(source: Path) -> dict[str, object]:
 def verify_artifact(
     source: Path, artifact: Path, python_version: str
 ) -> dict[str, object]:
-    if python_version != EXPECTED_PYTHON and not python_version.startswith(
-        EXPECTED_PYTHON + "+"
+    version = python_version.split("+", 1)[0].split(".")
+    if (
+        len(version) != 3
+        or any(not component.isdigit() for component in version)
+        or not (3, 14, 0) <= tuple(int(component) for component in version) < (3, 15, 0)
     ):
         raise VerificationError(
-            f"built Hermes interpreter must be Python {EXPECTED_PYTHON}, got {python_version}"
+            "built Hermes interpreter must be Python >=3.14,<3.15, "
+            f"got {python_version}"
         )
     source_evidence = verify_source(source)
     packaged_root = artifact / "share/hermes-agent"

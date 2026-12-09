@@ -11,7 +11,9 @@ does not authorize production runtime integration or a Woobe release.
 | Release | `v1.0.0` |
 | Commit | `2e0157dd930767521e3f9ed1a7f61a7b59a0576d` |
 | Upstream `pyproject.toml` version | `0.0.0`; the tag and commit identify this source release |
-| Python | `3.14.9` (declared by the upstream Nix output) |
+| Upstream Python range | `>=3.11,<3.15`, as declared by `pyproject.toml` |
+| Nix runtime Python | `3.14.8`, resolved from the pinned nixpkgs input |
+| Standalone Python in `pm/lock.json` | `3.14.9+20261021` (separate from the Nix runtime) |
 | Build output | Upstream-supported Nix flake `minimal` |
 | Target | `x86_64-linux`; isolated CI job with Nix sandboxing |
 
@@ -93,9 +95,11 @@ Woobe `package-build` workflow still runs as a separate applicable PR check.
 
 The distribution is isolated from Woobe's runtime, databases, public API,
 container images, and release pipeline. The smoke test imports the packaged
-Hermes CLI, captures help and version output, and checks Python 3.14.9 from a
-fresh empty home with no credentials. Docker disables network access for both
-commands. The test does not use real model endpoints, external services, or
-live capabilities. Passing the build and smoke proves packaging and
-importability for this pin only, not semantic compatibility, security of every
-plugin, or production readiness.
+Hermes CLI, captures help and version output, and checks the runtime version
+against the version evaluated from the pinned Nix output (currently 3.14.8)
+from a fresh empty home with no credentials. The 3.14.9+20261021 Python entry
+in `pm/lock.json` is a separate standalone toolchain pin. Docker disables
+network access for both commands. The test does not use real model endpoints,
+external services, or live capabilities. Passing the build and smoke proves
+packaging and importability for this pin only, not semantic compatibility,
+security of every plugin, or production readiness.

@@ -198,9 +198,7 @@ class HermesDistributionEvidenceTests(unittest.TestCase):
                 patch.object(verifier, "LEGAL_DIGESTS", legal),
                 patch.object(verifier, "verify_source", return_value=source_record),
             ):
-                evidence = verifier.verify_artifact(
-                    source, artifact, verifier.EXPECTED_PYTHON
-                )
+                evidence = verifier.verify_artifact(source, artifact, "3.14.8")
                 self.assertEqual(evidence["build"]["packaged_plugin_manifest_count"], 1)
                 self.assertEqual(evidence["build"]["packaged_plugin_file_count"], 5)
                 (packaged_root / "plugins/example/plugin.yaml").write_bytes(
@@ -209,7 +207,17 @@ class HermesDistributionEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     verifier.VerificationError, "plugin file changed"
                 ):
-                    verifier.verify_artifact(source, artifact, verifier.EXPECTED_PYTHON)
+                    verifier.verify_artifact(source, artifact, "3.14.8")
+
+    def test_artifact_runtime_must_fit_supported_python_range(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for version in ("3.13.9", "3.15.0", "3.14.8rc1"):
+                with self.subTest(version=version):
+                    with self.assertRaisesRegex(
+                        verifier.VerificationError, "Python >=3.14,<3.15"
+                    ):
+                        verifier.verify_artifact(root, root, version)
 
 
 if __name__ == "__main__":

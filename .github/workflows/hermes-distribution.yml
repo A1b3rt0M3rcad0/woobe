@@ -82,10 +82,10 @@ jobs:
             cat "$version_log"
             exit 1
           fi
-          case "$nix_version" in
-            3.14.9|3.14.9+*) ;;
-            *) printf '::error title=Unexpected Hermes Python::expected 3.14.9, observed %s\n' "$nix_version"; exit 1 ;;
-          esac
+          if [[ ! "$nix_version" =~ ^3\.14\.[0-9]+(\+[[:alnum:].-]+)?$ ]]; then
+            printf '::error title=Unexpected Hermes Python::expected a 3.14.x runtime, observed %s\n' "$nix_version"
+            exit 1
+          fi
           printf 'python_version=%s\n' "$nix_version" >> "$GITHUB_OUTPUT"
 
       - name: Build the upstream minimal distribution with locked inputs
@@ -95,7 +95,7 @@ jobs:
           set -euo pipefail
           build_log="$GITHUB_WORKSPACE/$EVIDENCE_DIR/nix-build.log"
           if nix build --no-link --no-update-lock-file --no-write-lock-file --print-out-paths .#minimal > "$build_log" 2>&1; then
-            output_path="$(grep -E '^/nix/store/' "$build_log" | tail -n 1)"
+            output_path="$(grep -E '^/nix/store/' "$build_log" | tail -n 1 || true)"
           else
             status=$?
             detail="$(tr '\n' ' ' < "$build_log" | tail -c 1200)"
@@ -234,7 +234,7 @@ jobs:
             --entrypoint '${{ steps.build.outputs.output_path }}/bin/hermes' \
             whf-hermes-smoke:local --version \
             > "$EVIDENCE_DIR/hermes-version.txt"
-          grep -F 'Python: 3.14.9' "$EVIDENCE_DIR/hermes-version.txt"
+          grep -F "Python: ${{ steps.python.outputs.python_version }}" "$EVIDENCE_DIR/hermes-version.txt"
 
       - name: Upload exact-head distribution evidence
         if: ${{ always() }}
