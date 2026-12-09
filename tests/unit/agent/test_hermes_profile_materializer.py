@@ -116,7 +116,16 @@ def test_profile_assets_are_deterministic_immutable_and_scope_roots_are_separate
             "provider": "openai",
             "base_url": "http://127.0.0.1:8765/v1",
         },
+        "model_overrides": {
+            "openai": {
+                "fake-model": {
+                    "stream_usage": False,
+                    "unsupported_params": ["stream_options"],
+                },
+            },
+        },
         "toolsets": [],
+        "agent": {"api_max_retries": 1, "auto_recovery_cycles": 0},
     }
     assert stat.S_IMODE(release_a.asset_root.stat().st_mode) == 0o500
     assert stat.S_IMODE(release_a.asset_root.joinpath("SOUL.md").stat().st_mode) == 0o400

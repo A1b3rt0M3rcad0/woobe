@@ -33,6 +33,8 @@ def request(
     scope_id: str = "scope-a",
     prompt: str = "hello",
     history: tuple[HermesConversationMessage, ...] = (),
+    temperature: float = 0.2,
+    max_output_tokens: int = 1000,
 ) -> HermesExecutionEnvelope:
     return HermesExecutionEnvelope(
         request_id=request_id,
@@ -43,6 +45,8 @@ def request(
         prompt=prompt,
         deadline_seconds=5.0,
         conversation_history=history,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
     )
 
 
@@ -76,6 +80,8 @@ def write_probe_worker(path: Path) -> Path:
                 "database_ambient_present": "DATABASE_URL" in os.environ,
                 "safe_mode": os.environ.get("HERMES_SAFE_MODE"),
                 "hermes_source": os.environ.get("WHF_HERMES_SOURCE"),
+                "stream_retries": os.environ.get("HERMES_STREAM_RETRIES"),
+                "hermes_revision": os.environ.get("WHF_HERMES_SOURCE_REVISION"),
             }
             emit({"kind":"result","schema_version":frame["schema_version"],"request_id":frame["request_id"],
                   "scope_id":frame["scope_id"],"status":"completed",
@@ -215,6 +221,34 @@ def test_envelope_roundtrips_and_has_no_credential_or_callback_fields() -> None:
         request_id="run-a", scope_id="scope-a", status="completed", output="done", error_code=None
     )
     assert HermesExecutionResult.from_mapping(result.to_mapping()) == result
+
+
+def test_v2_request_frames_keep_documented_default_model_options() -> None:
+    current = request(temperature=0.7, max_output_tokens=512).to_mapping()
+    current["schema_version"] = 2
+    current.pop("temperature")
+    current.pop("max_output_tokens")
+
+    decoded = HermesExecutionEnvelope.from_mapping(current)
+
+    assert decoded.temperature == 0.2
+    assert decoded.max_output_tokens == 1000
+
+
+@pytest.mark.parametrize(
+    ("temperature", "max_output_tokens"),
+    [
+        (float("nan"), 1000),
+        (2.1, 1000),
+        (True, 1000),
+        (0.2, True),
+        (0.2, 0),
+        (0.2, 131073),
+    ],
+)
+def test_envelope_rejects_out_of_range_model_options(temperature, max_output_tokens) -> None:
+    with pytest.raises(HermesProtocolError):
+        request(temperature=temperature, max_output_tokens=max_output_tokens)
 
 
 def test_conversation_history_rejects_roles_and_unbounded_content() -> None:
@@ -390,6 +424,10 @@ async def test_concurrent_scopes_get_distinct_home_cwd_and_secret_environment(
     assert second_probe["safe_mode"] == "1"
     assert first_probe["hermes_source"] == str(source)
     assert second_probe["hermes_source"] == str(source)
+    assert first_probe["stream_retries"] == "0"
+    assert second_probe["stream_retries"] == "0"
+    assert first_probe["hermes_revision"] == "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
+    assert second_probe["hermes_revision"] == "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
     assert first_key not in first.output and second_key not in second.output
 
 
@@ -546,6 +584,8 @@ async def test_pinned_worker_entrypoint_uses_fake_agent_with_tools_disabled(
                     assert kwargs["enabled_toolsets"] == []
                     assert kwargs["disabled_toolsets"] == []
                     assert kwargs["max_iterations"] == 1
+                    assert kwargs["max_tokens"] == 512
+                    assert kwargs["request_overrides"] == {"temperature": 0.7}
                     assert kwargs["skip_context_files"] is True
                     assert kwargs["skip_memory"] is True
                     assert kwargs["skip_background_review"] is True
@@ -566,9 +606,28 @@ async def test_pinned_worker_entrypoint_uses_fake_agent_with_tools_disabled(
         ),
         encoding="utf-8",
     )
+    worker_wrapper = tmp_path / "fake_worker_entrypoint.py"
+    woobe_core_source = Path(__file__).resolve().parents[3] / "packages" / "woobe-core" / "src"
+    worker_wrapper.write_text(
+        textwrap.dedent(
+            f"""
+            import sys
+            sys.path.insert(0, {str(woobe_core_source)!r})
+            from modules.agent.infra.execution.hermes_worker_poc import worker
+
+            # This subprocess fixture is intentionally not the registered Hermes pin.
+            # Stub only the pin patch gate so the test can exercise the worker's public
+            # envelope/stream/result path with its fake AIAgent.
+            worker.apply_pinned_hermes_single_request_patch = lambda **_kwargs: "test-fake-pin"
+            worker.main()
+            """
+        ),
+        encoding="utf-8",
+    )
     runner = HermesProcessRunner(
         python_executable=sys.executable,
         hermes_source=source,
+        worker_entrypoint=worker_wrapper,
         isolation_parent=tmp_path,
     )
     envelope = request(
@@ -576,6 +635,8 @@ async def test_pinned_worker_entrypoint_uses_fake_agent_with_tools_disabled(
         scope_id="worker-fake-agent-scope",
         prompt="synthetic worker prompt",
         history=(HermesConversationMessage("user", "synthetic earlier turn"),),
+        temperature=0.7,
+        max_output_tokens=512,
     )
     events: list[HermesExecutionEvent] = []
 

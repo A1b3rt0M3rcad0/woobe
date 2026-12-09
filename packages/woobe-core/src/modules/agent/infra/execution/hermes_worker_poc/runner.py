@@ -11,6 +11,8 @@ import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
+from modules.agent.application.interfaces.engine_registry import HERMES_ENGINE_REVISION
+
 from .protocol import (
     MAX_FRAME_BYTES,
     HermesExecutionEnvelope,
@@ -234,8 +236,12 @@ class HermesProcessRunner:
             "PYTHONNOUSERSITE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "HERMES_SAFE_MODE": "1",
+            # Supported Hermes controls: one streaming attempt per isolated
+            # worker; Woobe owns retry and per-attempt metering.
+            "HERMES_STREAM_RETRIES": "0",
             "OPENAI_API_KEY": provider_api_key,
             "WHF_HERMES_SOURCE": str(self.hermes_source),
+            "WHF_HERMES_SOURCE_REVISION": HERMES_ENGINE_REVISION,
         }
 
     async def _drain_stderr(self, reader: asyncio.StreamReader, capture: bytearray) -> None:
