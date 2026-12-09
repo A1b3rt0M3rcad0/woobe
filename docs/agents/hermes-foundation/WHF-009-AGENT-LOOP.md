@@ -41,8 +41,10 @@ history of user/assistant text messages and the current user prompt. Agent
 instructions are materialized through the existing profile materializer. It
 rejects Tool history, non-text conversation, JSON output, active Woobe Tools or
 Knowledge, non-empty External Context, Skills, and other unmapped system
-context. These paths return an explicit unsupported outcome; no fallback to
-Standard occurs for a Hermes-pinned Agent.
+context. Enabled Skill bindings are checked directly in frozen `runtime_config`
+before checking any prepared invocation context, so an absent `skill_context`
+does not bypass the guard. These paths return an explicit unsupported outcome;
+no fallback to Standard occurs for a Hermes-pinned Agent.
 
 ## Protocol, streaming and usage
 
@@ -87,10 +89,11 @@ Hermes package or provider client ran.
 
 The pinned-worker smoke script is configured to use only a loopback fake
 OpenAI-compatible server and to check the exact host, fixed response, history,
-empty tools and deltas. This environment did not execute that script: the pinned
-Hermes interpreter `/tmp/hermes-whf225-venv/bin/python` was absent, and importing
-the checkout with the shared Woobe interpreter stopped at missing `ruamel`.
-No dependency installation was attempted because the overlay had about 285 MB
-free. Do not report the pinned-worker/provider smoke as passing; the exact-head
-CI or a provisioned pinned Hermes environment must complete that check. No
-external provider, production service, real customer data or deploy is used.
+empty tools and deltas. It passed on this head using Hermes commit
+`2e0157dd930767521e3f9ed1a7f61a7b59a0576d` and the isolated interpreter
+`/tmp/hermes-whf230-venv/bin/python`: both turns completed with the fixed fake
+answer, and all 20 observed HTTP requests used the same local fake provider at
+`127.0.0.1:<ephemeral port>` (including 2 chat-completion requests). No
+external provider, production service, real
+customer data or deploy was used. Compose/build and package-build checks remain
+for exact-head CI.

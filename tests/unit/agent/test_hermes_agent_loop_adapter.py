@@ -305,6 +305,42 @@ async def test_agent_loop_adapter_fails_closed_for_tools_json_and_unsupported_hi
     assert runner.envelope is None
 
 
+@pytest.mark.asyncio
+async def test_enabled_runtime_skill_fails_before_runner_without_execution_context(
+    tmp_path,
+) -> None:
+    request = _request()
+    request.agent.settings["runtime_config"]["skills"] = {
+        "bindings": [
+            {
+                "skill_id": str(uuid4()),
+                "skill_version_id": str(uuid4()),
+                "enabled": True,
+            }
+        ]
+    }
+    request_id = str(uuid4())
+    scope_id = str(uuid4())
+    runner = _FakeRunner(
+        result=HermesExecutionResult(
+            request_id=request_id,
+            scope_id=scope_id,
+            status="completed",
+            output="must-not-run",
+            error_code=None,
+        )
+    )
+    context_token = current_execution.set(None)
+    try:
+        adapter = HermesAgentLoopAdapter(runner=runner, profile_storage_root=tmp_path)
+        with pytest.raises(HermesAgentLoopUnsupportedError, match="enabled Skills"):
+            await adapter.execute(request)
+    finally:
+        current_execution.reset(context_token)
+
+    assert runner.envelope is None
+
+
 def test_minimal_execution_strategy_binding_keeps_engine_identity_separate() -> None:
     engine = build_engine_registry().resolve_runtime_config(_runtime_config())
     plan = ModelRuntimePlanBuilder().build(

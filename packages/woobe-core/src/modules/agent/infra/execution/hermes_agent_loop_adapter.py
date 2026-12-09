@@ -81,6 +81,30 @@ class HermesAgentLoopUnsupportedError(NotImplementedError):
     """A pinned Hermes turn requires a capability that this adapter does not bind."""
 
 
+def _reject_enabled_skill_bindings(runtime_config: Mapping[str, Any]) -> None:
+    raw_skills = runtime_config.get("skills")
+    if raw_skills is None:
+        return
+    if not isinstance(raw_skills, Mapping) or set(raw_skills) - {"bindings", "snapshots"}:
+        raise HermesAgentLoopUnsupportedError(
+            "invalid Skill bindings are unsupported by the Hermes Agent Loop"
+        )
+    raw_bindings = raw_skills.get("bindings", [])
+    if not isinstance(raw_bindings, (list, tuple)):
+        raise HermesAgentLoopUnsupportedError(
+            "invalid Skill bindings are unsupported by the Hermes Agent Loop"
+        )
+    for binding in raw_bindings:
+        if (
+            not isinstance(binding, Mapping)
+            or set(binding) - {"skill_id", "skill_version_id", "enabled"}
+            or binding.get("enabled", True) is not False
+        ):
+            raise HermesAgentLoopUnsupportedError(
+                "enabled Skills are not supported by the Hermes Agent Loop yet"
+            )
+
+
 def _provider_name(value: object) -> str:
     provider = getattr(value, "value", value)
     return provider.strip().lower() if isinstance(provider, str) else ""
@@ -235,6 +259,7 @@ class HermesAgentLoopAdapter:
         engine = build_engine_registry().resolve_runtime_config(runtime_config)
         if engine.engine_id != HERMES_ENGINE_ID:
             raise ValueError("Hermes adapter requires an explicit pinned Hermes engine")
+        _reject_enabled_skill_bindings(runtime_config)
 
         provider = _provider_name(request.agent.provider)
         model_name = getattr(request.agent, "model", None)
