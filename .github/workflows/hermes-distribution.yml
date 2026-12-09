@@ -6,6 +6,7 @@ on:
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '.github/workflows/hermes-distribution.yml'
+      - 'scripts/ci/hermes_distribution_overlay.nix'
       - 'scripts/ci/verify_hermes_distribution.py'
       - 'tests/unit/test_hermes_distribution_evidence.py'
       - 'docs/agents/hermes-foundation/WHF-003-DISTRIBUTION.md'
@@ -156,7 +157,7 @@ jobs:
               --prepare-from '${{ steps.build.outputs.output_path }}' \
               --prepare-to "$bundle" \
               --evidence-dir "$EVIDENCE_DIR" &&
-            distribution_path="$(nix-store --add "$bundle")" &&
+            distribution_path="$(HERMES_FLAKE="$GITHUB_WORKSPACE/.hermes-upstream" HERMES_BUNDLE="$bundle" nix build --impure --no-link --no-update-lock-file --no-write-lock-file --print-out-paths --file scripts/ci/hermes_distribution_overlay.nix)" &&
             test -d "$distribution_path/share/hermes-agent" &&
             python scripts/ci/verify_hermes_distribution.py \
               --source "$HERMES_SOURCE" \

@@ -28,11 +28,12 @@ The exact SHA-256 values at the pinned source commit are:
 
 The Nix-aware SBOM generator is `tiiuae/sbomnix` commit
 `ba477ebb5b819adb731168ee47d36ce4b43807d5`; its own `flake.lock` SHA-256 is
-`314d3aafe34797ce7dfbea28ca5f6a537f7917c15c9357182f55102891cdea95`. It
-generates SPDX, CycloneDX and CSV inventories from the final content-hashed
-distribution store path and its runtime closure. Missing license conclusions
-remain `NOASSERTION`; store-path targeting does not provide Nixpkgs metadata
-enrichment through a flake context.
+`314d3aafe34797ce7dfbea28ca5f6a537f7917c15c9357182f55102891cdea95`. The
+verified legal/plugin overlay is wrapped in a `runCommand` derivation using
+the Hermes pin's locked nixpkgs input, so the final distribution path retains
+Nix derivation metadata. `sbomnix` generates SPDX, CycloneDX and CSV
+inventories from that final derived output and its runtime closure. Missing
+license conclusions remain `NOASSERTION`.
 
 The build must use the upstream `minimal` output and must not bypass the
 upstream wheel/build guard. The pinned upstream output omits the root MIT
@@ -44,7 +45,7 @@ against the pin. This packaging overlay does not patch upstream source or
 change runtime code. CI checks out the release tag, requires its exact commit,
 verifies all three lock digests and the upstream Python lock, and builds with
 lockfile writes disabled. It records hashes and recursive closure inventories
-for both the upstream `.#minimal` output and the final distribution store
+for both the upstream `.#minimal` output and the final derived distribution
 path, plus SPDX/CycloneDX SBOM evidence for the final runtime closure. The
 clean build uses the Nix sandbox and may fetch only the declared, lock-pinned
 inputs. The CLI smoke runs from the final distribution store path in a Docker
@@ -72,7 +73,7 @@ artifact evidence:
 - `plugins/security-guidance/NOTICE`
 
 The Nix-aware SPDX/CycloneDX SBOM and recursive Nix closure inventory are
-generated from the final content-hashed distribution output. A companion
+generated from the final derived distribution output. A companion
 dependency table preserves each discovered package's declared and concluded
 license values, including `NOASSERTION` where no conclusion is available.
 Those entries require review against original package texts before any
