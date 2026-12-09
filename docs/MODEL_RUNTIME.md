@@ -40,6 +40,12 @@ Tools are conditional: a Strategy may allow Tools without requiring them. When T
 
 Output validity is modality-specific. Empty text is invalid for a text-output strategy, but a valid embedding/image/audio/custom output is not considered empty merely because it contains no text.
 
+## Engine selection
+
+Engine identity is resolved separately from the execution algorithm. The engine registry is application-owned and resolves a complete snapshot tuple (`engine_id`, version, revision, config schema version and config); it never follows a mutable "latest" entry. Multiple releases of one engine can remain registered side by side, so each frozen pin resolves to its own descriptor. Historical snapshots without engine fields continue to resolve as the legacy engine and are not backfilled, preserving their snapshot material. Legacy remains the only default.
+
+The initial Hermes candidate is opt-in and pinned to `NousResearch/hermes-agent` v1.0.0, commit `2e0157dd930767521e3f9ed1a7f61a7b59a0576d`. Its current compatibility contract is limited to conversational `language.generate` with text input and output. This registry entry does not execute Hermes: explicit runtime selection is rejected before provider construction until the separate Agent Loop adapter is available. It does not add Hermes to the ExecutionStrategy catalog or change the standard runtime default.
+
 ## ModelSpec resolution and override precedence
 
 Woobe uses one normalized ModelSpec contract rather than maintaining a second global model database.

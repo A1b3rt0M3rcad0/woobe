@@ -7,6 +7,9 @@ from modules.agent.application.execution_strategy_registry import (
     SUPPORTED_EXECUTION_STRATEGIES,
     list_execution_strategies,
 )
+from modules.agent.application.interfaces.engine_registry import (
+    canonicalize_engine_runtime_config,
+)
 from shared.contracts.errors import ValidationError
 
 
@@ -44,7 +47,7 @@ def canonicalize_execution_strategy_runtime_config(value: object) -> dict:
     runtime_config["execution_strategy"] = execution_strategy_from_runtime_config(
         runtime_config
     )
-    return runtime_config
+    return canonicalize_engine_runtime_config(runtime_config)
 
 
 __all__ = [
