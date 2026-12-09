@@ -12,6 +12,7 @@ does not authorize production runtime integration or a Woobe release.
 | Commit | `2e0157dd930767521e3f9ed1a7f61a7b59a0576d` |
 | Upstream `pyproject.toml` version | `0.0.0`; the tag and commit identify this source release |
 | Upstream Python range | `>=3.11,<3.15`, as declared by `pyproject.toml` |
+| Woobe Python requirement | `>=3.14`, declared in root `pyproject.toml` and `packages/woobe-core/pyproject.toml` |
 | Nix runtime Python | `3.14.8`, resolved from the pinned nixpkgs input |
 | Standalone Python in `pm/lock.json` | `3.14.9+20261021` (separate from the Nix runtime) |
 | Build output | Upstream-supported Nix flake `minimal` |
